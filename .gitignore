@@ -1,0 +1,52 @@
+# --- Gradle ---
+.gradle/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# --- Android / IDE ---
+local.properties
+*.iml
+.idea/
+.navigation/
+*.apk
+*.aab
+*.ap_
+*.dex
+output-metadata.json
+lint-results*.*
+*.hprof
+
+# --- Kotlin / JVM ---
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# --- Native binaries & runtime payloads (never commit) ---
+app/src/main/jniLibs/**/*.so
+runtime-cache/
+bedrock-server-*.zip
+ubuntu-base-*.tar.gz
+
+# --- Minecraft content ---
+*.mcworld
+*.mcpack
+*.mcaddon
+
+# --- Signing: release keys stay out; deterministic debug keystore is tracked ---
+*.jks
+*.keystore
+release.keystore
+keystore.properties
+!signing/dev-debug.keystore
