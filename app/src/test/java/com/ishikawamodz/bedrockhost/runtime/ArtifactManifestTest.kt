@@ -31,8 +31,12 @@ class ArtifactManifestTest {
             ArtifactManifest.PROOT_LOADER_BIONIC.sha256,
         )
         assertEquals(
-            "9037dfb757299dc495c417866e4bcbd0a435b6397fa44ce8c93c7ef67541408d",
+            "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf",
             ArtifactManifest.UBUNTU_ROOTFS_ARM64.sha256,
+        )
+        assertEquals(
+            39_209_280L,
+            ArtifactManifest.UBUNTU_ROOTFS_ARM64.expectedSizeBytes,
         )
         assertEquals(
             "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538",
@@ -44,13 +48,13 @@ class ArtifactManifestTest {
 
     @Test
     fun `constantTimeHashEquals validates 64-char lowercase hex and equality`() {
-        val digest = "9037dfb757299dc495c417866e4bcbd0a435b6397fa44ce8c93c7ef67541408d"
+        val digest = "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf"
         assertTrue(ArtifactManifest.constantTimeHashEquals(digest, digest))
         assertFalse(ArtifactManifest.constantTimeHashEquals(digest, digest.uppercase()))
         assertFalse(
             ArtifactManifest.constantTimeHashEquals(
                 digest,
-                "9037dfb757299dc495c417866e4bcbd0a435b6397fa44ce8c93c7ef67541408e",
+                "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cde",
             ),
         )
         assertFalse(ArtifactManifest.constantTimeHashEquals(digest, "short"))

@@ -510,8 +510,6 @@ fun HostRootScreen(
                         viewModel = dashboardViewModel,
                         contentPadding = innerPadding,
                         onShowRuntimeSetup = { hostViewModel.setRuntimeSetupVisible(true) },
-                        onOpenDiagnosticsSheet = { hostViewModel.setDiagnosticsSheetVisible(true) },
-                        onOpenOledMode = { hostViewModel.setOledMode(true) },
                         onNavigateToVersions = { hostViewModel.selectTab(HostTab.VERSIONS) },
                         onNavigateToConfig = { hostViewModel.selectTab(HostTab.CONFIG) },
                         onNavigateToNetwork = { hostViewModel.selectTab(HostTab.NETWORK) },

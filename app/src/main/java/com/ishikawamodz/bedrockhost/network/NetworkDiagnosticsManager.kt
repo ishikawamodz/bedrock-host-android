@@ -2,6 +2,7 @@ package com.ishikawamodz.bedrockhost.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.ishikawamodz.bedrockhost.runtime.ArtifactManifest
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -13,24 +14,121 @@ import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 
+enum class ActiveNetworkTransport {
+    WIFI,
+    CELLULAR,
+    ETHERNET,
+    OTHER,
+    NONE,
+}
+
+data class ActiveNetworkInfo(
+    val ipv4: String?,
+    val transport: ActiveNetworkTransport,
+) {
+    val isWifi: Boolean get() = transport == ActiveNetworkTransport.WIFI
+    val isCellular: Boolean get() = transport == ActiveNetworkTransport.CELLULAR
+    val isCgnatIpv4: Boolean get() = ipv4 != null && NetworkAddressClassifier.isCgnatIpv4(ipv4)
+    val isWifiLanCapable: Boolean get() = isWifi && !isCgnatIpv4 && !ipv4.isNullOrBlank()
+}
+
+data class ActiveNetworkPresentation(
+    val ipLabel: String,
+    val summaryLine: String,
+    val advisoryNote: String?,
+    val isWifiLanReady: Boolean,
+)
+
+object NetworkAddressClassifier {
+
+    fun isCgnatIpv4(ipv4: String): Boolean {
+        if (!NetherNetConfigValidator.isNumericIpv4(ipv4)) return false
+        val parts = ipv4.trim().split('.')
+        val first = parts[0].toIntOrNull() ?: return false
+        val second = parts[1].toIntOrNull() ?: return false
+        return first == 100 && second in 64..127
+    }
+
+    fun describeActiveNetwork(info: ActiveNetworkInfo, port: Int): ActiveNetworkPresentation {
+        val (ipLabel, advisoryNote) = when (info.transport) {
+            ActiveNetworkTransport.WIFI -> if (info.isCgnatIpv4) {
+                "Active Device IPv4 (CGNAT)" to
+                    "Carrier CGNAT (100.64.0.0/10) detected. LAN Only & Port Forward require standard Wi-Fi LAN; use Playit.gg instead."
+            } else {
+                "Active Wi-Fi IPv4" to null
+            }
+
+            ActiveNetworkTransport.CELLULAR -> {
+                val advisory = if (info.isCgnatIpv4) {
+                    "Carrier CGNAT (100.64.0.0/10) detected on cellular. LAN Only & Port Forward require Wi-Fi; use Playit.gg on cellular."
+                } else {
+                    "Cellular connection active. LAN Only & Port Forward require Wi-Fi; use Playit.gg on cellular."
+                }
+                "Active Device IPv4 (Cellular)" to advisory
+            }
+
+            ActiveNetworkTransport.ETHERNET -> if (info.isCgnatIpv4) {
+                "Active Device IPv4 (CGNAT)" to
+                    "Carrier CGNAT (100.64.0.0/10) detected. LAN Only & Port Forward require standard Wi-Fi LAN; use Playit.gg instead."
+            } else {
+                "Active Device IPv4 (Ethernet)" to null
+            }
+
+            ActiveNetworkTransport.OTHER -> if (info.isCgnatIpv4) {
+                "Active Device IPv4 (Cellular)" to
+                    "Carrier CGNAT (100.64.0.0/10) detected. LAN Only & Port Forward require Wi-Fi; use Playit.gg."
+            } else {
+                "Active Device IPv4 (Other)" to
+                    "Non-Wi-Fi transport active. LAN Only & Port Forward require Wi-Fi."
+            }
+
+            ActiveNetworkTransport.NONE -> "Active Device IPv4" to
+                "Not connected to Wi-Fi. LAN Only & Port Forward require an active Wi-Fi connection."
+        }
+
+        return ActiveNetworkPresentation(
+            ipLabel = ipLabel,
+            summaryLine = "$ipLabel: ${info.ipv4 ?: "Not connected"} • Port $port",
+            advisoryNote = advisoryNote,
+            isWifiLanReady = info.isWifiLanCapable,
+        )
+    }
+}
+
 fun interface LocalNetworkProvider {
-    fun getActiveWifiIpv4(): String?
+    fun getActiveNetworkInfo(): ActiveNetworkInfo
+
+    fun getActiveWifiIpv4(): String? {
+        val info = getActiveNetworkInfo()
+        return if (info.isWifiLanCapable) info.ipv4 else null
+    }
 }
 
 class AndroidLocalNetworkProvider(
     private val context: Context,
 ) : LocalNetworkProvider {
-    override fun getActiveWifiIpv4(): String? {
+    override fun getActiveNetworkInfo(): ActiveNetworkInfo {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return null
-        val network = runCatching { cm.activeNetwork }.getOrNull() ?: return null
-        val linkProps = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return null
-        val candidates = linkProps.linkAddresses
-            .map { it.address }
-            .filterIsInstance<Inet4Address>()
-            .filter { !it.isLoopbackAddress }
+            ?: return ActiveNetworkInfo(null, ActiveNetworkTransport.NONE)
+        val network = runCatching { cm.activeNetwork }.getOrNull()
+            ?: return ActiveNetworkInfo(null, ActiveNetworkTransport.NONE)
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+        val linkProps = runCatching { cm.getLinkProperties(network) }.getOrNull()
+        val candidates = linkProps?.linkAddresses
+            ?.map { it.address }
+            ?.filterIsInstance<Inet4Address>()
+            ?.filter { !it.isLoopbackAddress }
+            .orEmpty()
         val preferred = candidates.firstOrNull { it.isSiteLocalAddress } ?: candidates.firstOrNull()
-        return preferred?.hostAddress?.takeIf { NetherNetConfigValidator.isNumericIpv4(it) }
+        val ipv4 = preferred?.hostAddress?.takeIf { NetherNetConfigValidator.isNumericIpv4(it) }
+        val transport = when {
+            caps == null && ipv4 == null -> ActiveNetworkTransport.NONE
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> ActiveNetworkTransport.WIFI
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> ActiveNetworkTransport.CELLULAR
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> ActiveNetworkTransport.ETHERNET
+            else -> ActiveNetworkTransport.OTHER
+        }
+        return ActiveNetworkInfo(ipv4 = ipv4, transport = transport)
     }
 }
 
@@ -38,6 +136,10 @@ data class LanIpDriftResult(
     val currentLanIp: String?,
     val previousLanIp: String?,
     val hasDrifted: Boolean,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(
+        ipv4 = currentLanIp,
+        transport = if (currentLanIp != null) ActiveNetworkTransport.WIFI else ActiveNetworkTransport.NONE,
+    ),
 )
 
 data class JoinEndpointHealth(
@@ -54,6 +156,10 @@ data class PublicReachabilityReport(
     val lanIp: String?,
     val localJoinHealth: JoinEndpointHealth,
     val errorMessage: String? = null,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(
+        ipv4 = lanIp,
+        transport = if (lanIp != null) ActiveNetworkTransport.WIFI else ActiveNetworkTransport.NONE,
+    ),
 )
 
 /**
@@ -79,15 +185,19 @@ class NetworkDiagnosticsManager(
         .callTimeout(3, TimeUnit.SECONDS)
         .build()
 
+    fun getActiveNetworkInfo(): ActiveNetworkInfo = localNetworkProvider.getActiveNetworkInfo()
+
     fun checkLanIpv4Drift(previousLanIp: String?): LanIpDriftResult {
-        val current = localNetworkProvider.getActiveWifiIpv4()
+        val info = localNetworkProvider.getActiveNetworkInfo()
+        val wifiLanIp = if (info.isWifiLanCapable) info.ipv4 else null
         val drifted = !previousLanIp.isNullOrBlank() &&
-            !current.isNullOrBlank() &&
-            previousLanIp != current
+            !wifiLanIp.isNullOrBlank() &&
+            previousLanIp != wifiLanIp
         return LanIpDriftResult(
-            currentLanIp = current,
+            currentLanIp = wifiLanIp,
             previousLanIp = previousLanIp,
             hasDrifted = drifted,
+            activeNetwork = info,
         )
     }
 
@@ -136,7 +246,8 @@ class NetworkDiagnosticsManager(
         serverPort: Int,
         acceptingClientsObserved: Boolean,
     ): PublicReachabilityReport = withContext(ioDispatcher) {
-        val lanIp = localNetworkProvider.getActiveWifiIpv4()
+        val activeNet = localNetworkProvider.getActiveNetworkInfo()
+        val lanIp = activeNet.ipv4
         val joinHealth = probeLocalJoinEndpoint(serverPort, acceptingClientsObserved)
         val httpsUrl = ArtifactManifest.requireHttpsUrl(publicIpLookupUrl)
         val request = Request.Builder()
@@ -160,6 +271,7 @@ class NetworkDiagnosticsManager(
                 publicIp = publicIp,
                 lanIp = lanIp,
                 localJoinHealth = joinHealth,
+                activeNetwork = activeNet,
             )
         } catch (t: Throwable) {
             call.cancel()
@@ -169,6 +281,7 @@ class NetworkDiagnosticsManager(
                 lanIp = lanIp,
                 localJoinHealth = joinHealth,
                 errorMessage = t.message ?: "Public IP check failed",
+                activeNetwork = activeNet,
             )
         }
     }

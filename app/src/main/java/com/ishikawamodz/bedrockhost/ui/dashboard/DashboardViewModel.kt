@@ -13,6 +13,8 @@ import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.data.HostStoreSnapshot
 import com.ishikawamodz.bedrockhost.data.ServerRepository
 import com.ishikawamodz.bedrockhost.data.ServerSettings
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkInfo
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkTransport
 import com.ishikawamodz.bedrockhost.network.LanIpDriftResult
 import com.ishikawamodz.bedrockhost.network.NetworkDiagnosticsManager
 import com.ishikawamodz.bedrockhost.network.PlayitStatus
@@ -40,6 +42,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+fun formatServerSubtitle(
+    serverVersion: String?,
+    bdsBinaryInstalled: Boolean,
+    presetDisplayName: String,
+): String {
+    val versionPart = when {
+        !serverVersion.isNullOrBlank() -> "BDS ${serverVersion.trim()}"
+        bdsBinaryInstalled -> "BDS installed"
+        else -> "No BDS installed"
+    }
+    return "$versionPart • $presetDisplayName"
+}
+
 enum class DashboardStatusKind(val label: String) {
     STOPPED("Stopped"),
     PREPARING("Preparing"),
@@ -64,6 +79,7 @@ data class DashboardUiState(
     val isSelfChecking: Boolean = false,
     val playitStatus: PlayitStatus = PlayitStatus(),
     val lanIpv4: String? = null,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
     val lanIpDrift: LanIpDriftResult? = null,
     val notificationsEnabled: Boolean = true,
 ) {
@@ -78,6 +94,13 @@ data class DashboardUiState(
                 activeId != null &&
                 activeId != selectedServer?.id
         }
+
+    val serverSubtitle: String
+        get() = formatServerSubtitle(
+            serverVersion = selectedServer?.serverVersion,
+            bdsBinaryInstalled = bdsBinaryInstalled,
+            presetDisplayName = selectedServer?.box64Preset?.displayName ?: "Balanced",
+        )
 
     val statusKind: DashboardStatusKind
         get() {
@@ -138,11 +161,19 @@ data class DashboardUiState(
         get() {
             val server = selectedServer ?: return "Server Address"
             return when (server.networkMode) {
-                NetworkMode.LAN_ONLY -> "LAN IPv4 Address"
-                NetworkMode.PORT_FORWARD -> if (serverSettings.publicAddressOverride.isNotBlank()) {
-                    "Public Address (Port Forward)"
-                } else {
-                    "LAN IPv4 • Port Forward ${server.ipv4Port}"
+                NetworkMode.LAN_ONLY -> when {
+                    activeNetwork.isWifiLanCapable -> "LAN IPv4 Address"
+                    activeNetwork.isCellular -> "Device IPv4 (Cellular — LAN needs Wi-Fi)"
+                    activeNetwork.isCgnatIpv4 -> "Device IPv4 (CGNAT — LAN needs Wi-Fi)"
+                    activeNetwork.transport == ActiveNetworkTransport.NONE -> "LAN IPv4 (Connect Wi-Fi)"
+                    else -> "Device IPv4 (LAN needs Wi-Fi)"
+                }
+                NetworkMode.PORT_FORWARD -> when {
+                    serverSettings.publicAddressOverride.isNotBlank() -> "Public Address (Port Forward)"
+                    activeNetwork.isWifiLanCapable -> "LAN IPv4 • Port Forward ${server.ipv4Port}"
+                    activeNetwork.isCellular -> "Cellular IPv4 • Port Forward needs Wi-Fi"
+                    activeNetwork.isCgnatIpv4 -> "CGNAT IPv4 • Port Forward needs Wi-Fi"
+                    else -> "Device IPv4 • Port Forward ${server.ipv4Port}"
                 }
                 NetworkMode.PLAYIT -> if (serverSettings.playitPublicAddress.isNotBlank()) {
                     "Playit Public Tunnel Address"
@@ -160,6 +191,7 @@ private data class ProbeStateHolder(
     val selfCheckResult: SelfCheckResult? = null,
     val isSelfChecking: Boolean = false,
     val lanIpv4: String? = null,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
     val lanIpDrift: LanIpDriftResult? = null,
     val notificationsEnabled: Boolean = true,
 )
@@ -216,6 +248,7 @@ class DashboardViewModel(
             isSelfChecking = probe.isSelfChecking,
             playitStatus = playitStatus,
             lanIpv4 = probe.lanIpv4,
+            activeNetwork = probe.activeNetwork,
             lanIpDrift = probe.lanIpDrift,
             notificationsEnabled = probe.notificationsEnabled,
         )
@@ -281,7 +314,8 @@ class DashboardViewModel(
                 isRuntimeReady = runtimeReady,
                 bdsBinaryInstalled = bdsReady,
                 diagnostics = diagnostics,
-                lanIpv4 = driftResult.currentLanIp,
+                lanIpv4 = driftResult.activeNetwork.ipv4,
+                activeNetwork = driftResult.activeNetwork,
                 lanIpDrift = showDrift,
                 notificationsEnabled = notifEnabled,
             )

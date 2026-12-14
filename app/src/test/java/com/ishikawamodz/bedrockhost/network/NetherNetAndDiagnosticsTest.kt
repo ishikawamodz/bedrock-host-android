@@ -147,7 +147,9 @@ class NetherNetAndDiagnosticsTest {
                     .build()
 
                 val diagnostics = NetworkDiagnosticsManager(
-                    localNetworkProvider = LocalNetworkProvider { currentLan },
+                    localNetworkProvider = LocalNetworkProvider {
+                        ActiveNetworkInfo(currentLan, ActiveNetworkTransport.WIFI)
+                    },
                     baseHttpClient = mockPublicClient,
                     ioDispatcher = Dispatchers.Unconfined,
                 )
@@ -180,4 +182,93 @@ class NetherNetAndDiagnosticsTest {
                 serverThread.join(1_000L)
             }
         }
+
+    @Test
+    fun `isCgnatIpv4 accurately identifies RFC 6598 100-64-0-0 slash 10 range`() {
+        assertTrue(NetworkAddressClassifier.isCgnatIpv4("100.64.0.0"))
+        assertTrue(NetworkAddressClassifier.isCgnatIpv4("100.84.187.60"))
+        assertTrue(NetworkAddressClassifier.isCgnatIpv4("100.127.255.255"))
+
+        assertFalse(NetworkAddressClassifier.isCgnatIpv4("100.63.255.255"))
+        assertFalse(NetworkAddressClassifier.isCgnatIpv4("100.128.0.0"))
+        assertFalse(NetworkAddressClassifier.isCgnatIpv4("192.168.1.45"))
+        assertFalse(NetworkAddressClassifier.isCgnatIpv4("10.0.0.1"))
+        assertFalse(NetworkAddressClassifier.isCgnatIpv4("not-an-ip"))
+    }
+
+    @Test
+    fun `describeActiveNetwork labels Wi-Fi vs cellular CGNAT vs non-Wi-Fi transports accurately`() {
+        val wifiPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("192.168.1.45", ActiveNetworkTransport.WIFI),
+            port = 19132,
+        )
+        assertEquals("Active Wi-Fi IPv4", wifiPres.ipLabel)
+        assertEquals("Active Wi-Fi IPv4: 192.168.1.45 • Port 19132", wifiPres.summaryLine)
+        assertNull(wifiPres.advisoryNote)
+        assertTrue(wifiPres.isWifiLanReady)
+
+        val cellCgnatPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("100.84.187.60", ActiveNetworkTransport.CELLULAR),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4 (Cellular)", cellCgnatPres.ipLabel)
+        assertFalse(cellCgnatPres.summaryLine.contains("Wi-Fi"))
+        assertTrue(cellCgnatPres.advisoryNote?.contains("100.64.0.0/10") == true)
+        assertTrue(cellCgnatPres.advisoryNote?.contains("Wi-Fi") == true)
+        assertFalse(cellCgnatPres.isWifiLanReady)
+
+        val cellPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("10.12.34.56", ActiveNetworkTransport.CELLULAR),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4 (Cellular)", cellPres.ipLabel)
+        assertTrue(cellPres.advisoryNote?.contains("Wi-Fi") == true)
+        assertFalse(cellPres.isWifiLanReady)
+
+        val wifiCgnatPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("100.64.1.2", ActiveNetworkTransport.WIFI),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4 (CGNAT)", wifiCgnatPres.ipLabel)
+        assertFalse(wifiCgnatPres.ipLabel == "Active Wi-Fi IPv4")
+        assertTrue(wifiCgnatPres.advisoryNote?.contains("100.64.0.0/10") == true)
+        assertFalse(wifiCgnatPres.isWifiLanReady)
+
+        val otherCgnatPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("100.100.1.5", ActiveNetworkTransport.OTHER),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4 (Cellular)", otherCgnatPres.ipLabel)
+        assertFalse(otherCgnatPres.isWifiLanReady)
+
+        val otherPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("172.16.0.2", ActiveNetworkTransport.OTHER),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4 (Other)", otherPres.ipLabel)
+        assertFalse(otherPres.isWifiLanReady)
+
+        val nonePres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
+            port = 19132,
+        )
+        assertEquals("Active Device IPv4: Not connected • Port 19132", nonePres.summaryLine)
+        assertFalse(nonePres.isWifiLanReady)
+    }
+
+    @Test
+    fun `checkLanIpv4Drift ignores cellular and CGNAT addresses`() {
+        val diagnostics = NetworkDiagnosticsManager(
+            localNetworkProvider = LocalNetworkProvider {
+                ActiveNetworkInfo("100.84.187.60", ActiveNetworkTransport.CELLULAR)
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val drift = diagnostics.checkLanIpv4Drift("192.168.1.45")
+        assertNull(drift.currentLanIp)
+        assertFalse(drift.hasDrifted)
+        assertEquals("100.84.187.60", drift.activeNetwork.ipv4)
+        assertEquals(ActiveNetworkTransport.CELLULAR, drift.activeNetwork.transport)
+    }
 }

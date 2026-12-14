@@ -151,7 +151,11 @@ fun ConfigScreenContent(
                         count = ConfigSubSection.entries.size,
                     ),
                 ) {
-                    Text(section.label)
+                    Text(
+                        text = section.label,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
@@ -242,44 +246,73 @@ private fun PropertiesEditorSection(
                     onClick = onOpenVanillaSafePreview,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Optimize (Vanilla-Safe)")
+                    Text(
+                        text = "Optimize (Vanilla-Safe)",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
 
         item(key = "properties-toolbar") {
             SectionCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SingleChoiceSegmentedButtonRow {
-                        ConfigEditorMode.entries.forEachIndexed { index, mode ->
-                            SegmentedButton(
-                                selected = state.editorMode == mode,
-                                onClick = { onSelectEditorMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = ConfigEditorMode.entries.size,
-                                ),
-                            ) {
-                                Text(mode.label)
-                            }
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    ConfigEditorMode.entries.forEachIndexed { index, mode ->
+                        SegmentedButton(
+                            selected = state.editorMode == mode,
+                            onClick = { onSelectEditorMode(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = ConfigEditorMode.entries.size,
+                            ),
+                        ) {
+                            Text(
+                                text = mode.label,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
+                }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (state.editorMode == ConfigEditorMode.VISUAL) {
-                            OutlinedButton(onClick = { showAddPropDialog = true }) {
-                                Text("+ Key")
-                            }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.editorMode == ConfigEditorMode.VISUAL) {
+                        OutlinedButton(
+                            onClick = { showAddPropDialog = true },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "+ Key",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                         Button(
                             onClick = onSaveProperties,
                             enabled = state.hasUnsavedChanges,
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text("Save")
+                            Text(
+                                text = "Save",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = onSaveProperties,
+                            enabled = state.hasUnsavedChanges,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Save",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -436,14 +469,22 @@ fun VanillaSafeDiffSheetContent(
                 onClick = onDismiss,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Cancel")
+                Text(
+                    text = "Cancel",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
             Button(
                 onClick = onConfirmApply,
                 enabled = preview.diffs.isNotEmpty(),
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Apply Diff")
+                Text(
+                    text = "Apply Diff",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
@@ -614,11 +655,16 @@ private fun EngineBox64Section(
                             color = BedrockColors.TextSecondary,
                         )
                     }
+                    Spacer(modifier = Modifier.width(12.dp))
                     OutlinedButton(
                         onClick = onClearDynaCache,
                         enabled = !state.isSelectedServerRunning,
                     ) {
-                        Text("Clear DynaCache")
+                        Text(
+                            text = "Clear DynaCache",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }

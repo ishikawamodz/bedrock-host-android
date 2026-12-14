@@ -86,13 +86,14 @@ fun RuntimeDiagnosticsContent(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "Runtime Diagnostics",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
             )
             val ready = diag?.isHostReady == true
             StatusPill(
@@ -201,9 +202,17 @@ fun RuntimeDiagnosticsContent(
                         strokeWidth = 2.dp,
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Checking…")
+                    Text(
+                        text = "Checking…",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 } else {
-                    Text("Run Self-Check")
+                    Text(
+                        text = "Run Self-Check",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -223,7 +232,11 @@ fun RuntimeDiagnosticsContent(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Copy Diagnostics")
+                Text(
+                    text = "Copy Diagnostics",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
