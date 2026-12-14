@@ -1,0 +1,365 @@
+package com.ishikawamodz.bedrockhost.runtime
+
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.NetworkMode
+import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.core.model.ServerState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+
+class Box64AndProotEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class RecordedInvocation(
+        val command: List<String>,
+        val env: Map<String, String>,
+        val cwd: File,
+    )
+
+    private fun fakeProcess(
+        pid: Long = 5555L,
+        stdout: String = "",
+        stderr: String = "",
+        exitCode: Int = 0,
+        stdinSink: OutputStream = ByteArrayOutputStream(),
+    ): ManagedChildProcess = object : ManagedChildProcess {
+        override val pid: Long = pid
+        override val stdoutStream: InputStream =
+            ByteArrayInputStream(stdout.toByteArray(StandardCharsets.UTF_8))
+        override val stderrStream: InputStream =
+            ByteArrayInputStream(stderr.toByteArray(StandardCharsets.UTF_8))
+        override val stdinStream: OutputStream = stdinSink
+        override fun waitForExit(): Int = exitCode
+        override fun destroy() = Unit
+        override fun destroyForcibly() = Unit
+    }
+
+    @Test
+    fun `Box64Preset sets exact upstream env vars and never sets BOX64_DYNACACHE_COMPRESS`() {
+        val balanced = Box64Preset.BALANCED.toEnvMap()
+        assertEquals("2", balanced["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("512", balanced["BOX64_DYNAREC_FORWARD"])
+        assertEquals("2", balanced["BOX64_DYNAREC_CALLRET"])
+        assertEquals("1", balanced["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("1", balanced["BOX64_DYNAREC_WEAKBARRIER"])
+        assertEquals("1", balanced["BOX64_DYNAREC_FASTROUND"])
+        assertEquals("1", balanced["BOX64_DYNACACHE"])
+        assertEquals("256", balanced["BOX64_DYNACACHE_LIMIT"])
+        assertEquals("/box64_cache", balanced["BOX64_DYNACACHE_FOLDER"])
+        assertEquals("1", balanced["BOX64_NOBANNER"])
+        assertEquals("0", balanced["BOX64_LOG"])
+        assertFalse(balanced.containsKey("BOX64_DYNACACHE_COMPRESS"))
+        assertFalse(balanced.containsKey("BOX64_DYNAREC_PAUSE"))
+
+        val fast = Box64Preset.FAST.toEnvMap(dynarecPause = true)
+        assertTrue(Box64Preset.FAST.requiresDataLossWarning)
+        assertEquals("0", fast["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("3", fast["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("1", fast["BOX64_DYNAREC_PAUSE"])
+
+        val safe = Box64Preset.SAFE.toEnvMap()
+        assertEquals("0", safe["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("2", safe["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("2", safe["BOX64_DYNAREC_SAFEFLAGS"])
+        assertEquals("0", safe["BOX64_DYNACACHE"])
+
+        val noCache = Box64Preset.BALANCED.toEnvMap(dynaCacheEnabled = false)
+        assertEquals("0", noCache["BOX64_DYNACACHE"])
+        assertFalse(noCache.containsKey("BOX64_DYNACACHE_LIMIT"))
+        assertFalse(noCache.containsKey("BOX64_DYNACACHE_FOLDER"))
+    }
+
+    @Test
+    fun `ProotRuntimeEngine sanitizes guest environment and builds expected PRoot command`() {
+        val filesDir = tempFolder.newFolder("files")
+        val cacheDir = tempFolder.newFolder("cache")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs")
+        File(nativeLibDir, "libproot.so").writeText("proot")
+        File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+        val posix = JvmPosixOps(pageSize = 16_384, uid = 10442)
+        val engine = ProotRuntimeEngine(
+            filesDir = filesDir,
+            cacheDir = cacheDir,
+            nativeLibraryDir = nativeLibDir,
+            posixOps = posix,
+            dnsServerProvider = DnsServerProvider { listOf("192.168.1.1", "2001:4860:4860::8888") },
+            cpuCoreCountProvider = { 8 },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.prepareRootfsHygiene()
+        assertTrue(File(engine.rootfsDir, "server").isDirectory)
+        assertTrue(File(engine.rootfsDir, "box64_cache").isDirectory)
+        assertTrue(File(engine.rootfsDir, "tmp").isDirectory)
+        assertEquals(
+            511, // 0777
+            posix.chmodCalls.last { it.path == File(engine.rootfsDir, "tmp").absolutePath }.mode,
+        )
+        assertEquals(
+            "nameserver 192.168.1.1\nnameserver 2001:4860:4860::8888\n",
+            File(engine.rootfsDir, "etc/resolv.conf").readText(),
+        )
+        assertTrue(File(engine.rootfsDir, "etc/hosts").readText().contains("127.0.0.1 localhost"))
+        assertTrue(
+            File(engine.rootfsDir, "etc/passwd").readText()
+                .contains("aid_10442:x:10442:10442::/server:/bin/sh"),
+        )
+        val statText = engine.fakeProcStatFile.readText()
+        assertTrue(statText.contains("cpu0 "))
+        assertTrue(statText.contains("cpu7 "))
+        assertFalse(statText.contains("cpu8 "))
+        assertTrue(engine.fakeProcLoadavgFile.isFile)
+        assertTrue(engine.fakeProcUptimeFile.isFile)
+
+        val spec = RuntimeLaunchSpec(
+            command = listOf("/usr/local/bin/box64", "/server/bedrock_server"),
+            workingDirectory = "/server",
+            environment = mapOf(
+                "LD_PRELOAD" to "/system/lib64/evil.so",
+                "LD_LIBRARY_PATH" to "/system/lib64",
+                "ANDROID_ROOT" to "/system",
+                "BOX64_DYNACACHE_COMPRESS" to "1",
+                "PROOT_NO_SECCOMP" to "1",
+            ) + Box64Preset.BALANCED.toEnvMap(),
+            bindMounts = mapOf("/data/user/0/app/files/servers/s1" to "/server"),
+        )
+
+        val cmd = engine.buildProotCommand(spec)
+        assertEquals(engine.prootBinary.absolutePath, cmd[0])
+        assertTrue(cmd.contains("--kill-on-exit"))
+        assertTrue(cmd.contains("--link2symlink"))
+        assertFalse("Must NEVER pass --root-id", cmd.contains("--root-id"))
+        assertTrue(cmd.contains("/usr/local/bin/box64"))
+        assertTrue(cmd.contains("/server/bedrock_server"))
+        assertTrue(cmd.contains("${engine.fakeProcStatFile.absolutePath}:/proc/stat"))
+        assertTrue(cmd.contains("${engine.fakeProcLoadavgFile.absolutePath}:/proc/loadavg"))
+        assertTrue(cmd.contains("${engine.fakeProcUptimeFile.absolutePath}:/proc/uptime"))
+        assertTrue(cmd.contains("${engine.box64CacheDir.absolutePath}:/box64_cache"))
+        assertTrue(cmd.contains("/dev/urandom:/dev/urandom"))
+        assertTrue(cmd.contains("/dev/null:/dev/null"))
+
+        val noLink2SymCmd = engine.buildProotCommand(spec, enableLink2Symlink = false)
+        assertFalse(noLink2SymCmd.contains("--link2symlink"))
+
+        val env = engine.buildSanitizedEnvironment(spec.environment, useNoSeccomp = false)
+        assertFalse(env.containsKey("LD_PRELOAD"))
+        assertFalse(env.containsKey("LD_LIBRARY_PATH"))
+        assertFalse(env.containsKey("ANDROID_ROOT"))
+        assertFalse(env.containsKey("BOX64_DYNACACHE_COMPRESS"))
+        assertFalse(env.containsKey("PROOT_NO_SECCOMP"))
+        assertEquals(engine.prootTmpDir.absolutePath, env["PROOT_TMP_DIR"])
+        assertEquals(engine.prootLoaderBinary.absolutePath, env["PROOT_LOADER"])
+        assertEquals("/server", env["HOME"])
+        assertEquals("/tmp", env["TMPDIR"])
+        assertEquals("/usr/local/bin:/usr/bin:/bin", env["PATH"])
+        assertEquals("/server:/usr/lib/box64-x86_64-linux-gnu", env["BOX64_LD_LIBRARY_PATH"])
+        assertEquals("/etc/ssl/certs/ca-certificates.crt", env["CURL_CA_BUNDLE"])
+        assertEquals("/etc/ssl/certs/ca-certificates.crt", env["SSL_CERT_FILE"])
+
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.buildProotCommand(
+                RuntimeLaunchSpec(
+                    command = listOf("/system/bin/sh", "-c", "id"),
+                    workingDirectory = "/server",
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `runSelfCheck keeps seccomp on by default and falls back to PROOT_NO_SECCOMP only when uniquely needed`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("files-sc")
+            val cacheDir = tempFolder.newFolder("cache-sc")
+            val nativeLibDir = tempFolder.newFolder("native-sc")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            val invocations = mutableListOf<RecordedInvocation>()
+            var failSeccompOn = false
+            var failSeccompOff = false
+
+            val engine = ProotRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                nativeLibraryDir = nativeLibDir,
+                posixOps = JvmPosixOps(pageSize = 16_384, uid = 10100),
+                processExecutor = ProcessExecutor { cmd, env, cwd ->
+                    invocations += RecordedInvocation(cmd, env, cwd)
+                    val noSeccomp = env["PROOT_NO_SECCOMP"] == "1"
+                    if (!noSeccomp && failSeccompOn) {
+                        fakeProcess(stderr = "proot error: seccomp sigsys", exitCode = 1)
+                    } else if (noSeccomp && failSeccompOff) {
+                        fakeProcess(stderr = "proot error: exec failed", exitCode = 127)
+                    } else {
+                        fakeProcess(stdout = "Box64 arm64 v0.4.4 2f130fa with Dynarec\n", exitCode = 0)
+                    }
+                },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // Case 1: seccomp-ON succeeds -> stays enabled, 1 invocation only
+            val passOn = engine.runSelfCheck()
+            assertTrue(passOn.succeeded)
+            assertFalse(passOn.isDegradedNoSeccomp)
+            assertTrue(passOn.diagnostics.seccompEnabled)
+            assertEquals(1, invocations.size)
+            assertFalse(invocations.single().env.containsKey("PROOT_NO_SECCOMP"))
+            assertTrue(invocations.single().command.contains("/usr/local/bin/box64"))
+
+            // Case 2: seccomp-ON fails AND seccomp-OFF succeeds -> degraded mode active
+            invocations.clear()
+            failSeccompOn = true
+            failSeccompOff = false
+            val passFallback = engine.runSelfCheck()
+            assertTrue(passFallback.succeeded)
+            assertTrue(passFallback.isDegradedNoSeccomp)
+            assertFalse(passFallback.diagnostics.seccompEnabled)
+            assertEquals(2, invocations.size)
+            assertEquals("1", invocations[1].env["PROOT_NO_SECCOMP"])
+            assertEquals("1", engine.buildSanitizedEnvironment()["PROOT_NO_SECCOMP"])
+
+            // Case 3: BOTH fail -> degraded stays false
+            invocations.clear()
+            failSeccompOn = true
+            failSeccompOff = true
+            val bothFail = engine.runSelfCheck()
+            assertFalse(bothFail.succeeded)
+            assertFalse(bothFail.isDegradedNoSeccomp)
+            assertEquals(2, invocations.size)
+        }
+
+    @Test
+    fun `RuntimeDiagnostics flags non-4KB pages and sanitizes secrets and IPs in report`() {
+        val diag = RuntimeDiagnostics(
+            deviceAbi = "arm64-v8a",
+            pageSizeBytes = 16_384,
+            prootPresent = true,
+            prootLoaderPresent = true,
+            rootfsInstalled = true,
+            box64Version = "Box64 arm64 v0.4.4",
+            playitInstalled = true,
+            cpuCoreCount = 8,
+            seccompEnabled = false,
+            isDegradedNoSeccomp = true,
+            dynaCacheEnabled = true,
+            dynaCacheSizeBytes = 12_345_678L,
+            selfCheckOutput = "Box64 arm64 v0.4.4",
+        )
+        assertNotNull(diag.nonStandardPageSizeNote)
+        assertNull(diag.copy(pageSizeBytes = 4096).nonStandardPageSizeNote)
+
+        val sensitiveContext = """
+            BDS version 1.26.70.3 starting on 127.0.0.1:19132
+            LAN address 192.168.1.45:19132 and 10.0.2.15
+            Public IP: 203.0.113.42 and IPv6 [2001:db8::42]:19132
+            secret = "super_secret_playit_token_abc123"
+            --secret another_inline_secret_xyz
+        """.trimIndent()
+
+        val report = diag.buildSanitizedDiagnosticsReport(sensitiveContext)
+        assertFalse(report.contains("super_secret_playit_token_abc123"))
+        assertFalse(report.contains("another_inline_secret_xyz"))
+        assertFalse(report.contains("192.168.1.45"))
+        assertFalse(report.contains("10.0.2.15"))
+        assertFalse(report.contains("203.0.113.42"))
+        assertFalse(report.contains("2001:db8::42"))
+        assertTrue(report.contains("<REDACTED_SECRET>"))
+        assertTrue(report.contains("<REDACTED_LAN_IP>"))
+        assertTrue(report.contains("<REDACTED_PUBLIC_IP>"))
+        assertTrue(report.contains("<REDACTED_IP>"))
+        assertTrue("Must keep 127.0.0.1 loopback", report.contains("127.0.0.1"))
+        assertTrue("Must keep BDS version", report.contains("1.26.70.3"))
+        assertTrue("Must include 16 KB page note", report.contains("16384-byte"))
+    }
+
+    @Test
+    fun `BedrockVanillaAdapter tracks Running state, player counts, live locks, and graceful stop`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv")
+            File(serverDir, "bedrock_server").writeText("x86_64-elf")
+            val stdinCaptor = ByteArrayOutputStream()
+            var capturedSpec: RuntimeLaunchSpec? = null
+
+            val fakeEngine = object : RuntimeEngine {
+                override val id: String = "fake"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    capturedSpec = spec
+                    val exit = kotlinx.coroutines.CompletableDeferred<Int>()
+                    return object : RuntimeProcessHandle {
+                        override val pid: Long = 9001L
+                        override val outputLines = kotlinx.coroutines.flow.flow {
+                            emit("[INFO] Starting Server")
+                            emit("[INFO] Server started.")
+                            emit("[INFO] Player connected: Steve, xuid: 123456")
+                            emit("[INFO] Player disconnected: Steve, xuid: 123456")
+                        }
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) {
+                            stdinCaptor.write((line + "\n").toByteArray(StandardCharsets.UTF_8))
+                            if (line == "stop") {
+                                exit.complete(0)
+                            }
+                        }
+                        override fun destroy() {
+                            exit.complete(143)
+                        }
+                        override fun destroyForcibly() {
+                            exit.complete(137)
+                        }
+                    }
+                }
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) =
+                    RuntimeExecResult(0, "", "")
+                override suspend fun probeDiagnostics() = RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = fakeEngine,
+                commandSanitizer = { cmd -> Result.success(cmd.trim()) },
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            val instance = ServerInstance(
+                id = "srv-1",
+                name = "Test",
+                box64Preset = Box64Preset.BALANCED,
+                networkMode = NetworkMode.PORT_FORWARD,
+                createdAtEpochMs = 1L,
+            )
+
+            assertFalse(adapter.isLiveLockedPath("worlds/Bedrock level/db/CURRENT"))
+            val startResult = adapter.start(ServerStartRequest(instance, serverDir.absolutePath))
+            assertTrue(startResult.isSuccess)
+            assertEquals(listOf("/usr/local/bin/box64", "/server/bedrock_server"), capturedSpec?.command)
+            assertTrue(adapter.state.value is ServerState.Running)
+            assertTrue(adapter.isLiveLockedPath("worlds/Bedrock level/db/CURRENT"))
+            assertFalse(adapter.isLiveLockedPath("server.properties"))
+
+            val stopResult = adapter.stop(gracefulTimeoutMs = 5_000L)
+            assertTrue(stopResult.isSuccess)
+            assertEquals("stop\n", stdinCaptor.toString(StandardCharsets.UTF_8.name()))
+            assertEquals(ServerState.Stopped, adapter.state.value)
+            assertFalse(adapter.isLiveLockedPath("worlds/Bedrock level/db/CURRENT"))
+        }
+}

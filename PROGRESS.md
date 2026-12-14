@@ -7,10 +7,11 @@ Read this first on every fresh chat. Update the checklist, directory map, and no
 - [x] **M0 — `chore/env-setup`**: branch + git identity, lean Android skills (`.agents/skills/` ↔ `.claude/skills/`),
       `CLAUDE.md`/`GEMINI.md`, ignore files, this tracker, build-environment probe.
 - [x] **M1 (Prompt 1B-1) — `feat/m1-scaffold-ci`**: repo hygiene sync, Gradle `8.13` wrapper + AGP `8.13.2` / Kotlin `2.3.21` / Compose BOM `2026.05.01` scaffold, `minSdk 28` / `compileSdk 36` / `targetSdk 28`, `arm64-v8a`, `useLegacyPackaging`, `ExpiredTargetSdkVersion` lint off, public-safe signing, Soft Graphite & Cobalt M3 theme + `tnum` typography, `core/model/`, `runtime/` interfaces (`RuntimeEngine`, `RuntimeProvider`, `ServerEngineAdapter`), edge-to-edge `MainActivity`, unit tests, and GitHub Actions (`build-runtime-assets.yml` + `android-ci.yml`).
-- [ ] **M2 (Prompt 1B-2) — Runtime layer**: `ArtifactManifest` with pinned SHA-256, verified installer for Bionic `libproot.so`/`libproot_loader.so`, Ubuntu 24.04 ARM64 rootfs (pure-Kotlin Apache Commons Compress Tar Slip–safe extraction with PRoot virtual rootfs symlinks & byte-copied hardlinks), on-demand `playitd-linux-aarch64`, concrete `RuntimeEngine` / `RuntimeProvider` (`PROOT_NO_SECCOMP=1`, `PROOT_TMP_DIR`, `PROOT_LOADER`, `LD_LIBRARY_PATH=.`).
-- [ ] **M3 — BDS lifecycle**: BDS zip download/verify/extract (Zip Slip–safe), upgrade preserving `keys/`, `worlds/`, `server.properties`, allowlist/permissions configs; `ServerForegroundService` (`specialUse` + API 34 guard), `ServerEngineAdapter` for BDS + Box64 supervision, sanitized stdin console, log stream, Copy Address pill.
-- [ ] **M4 — Networking (M4B optional/deferred)**: `playitd-linux-aarch64` tunneling, NetherNet `transport=nethernet`, TCP `server-port` `/v1/join`, `server-udp-ports` matched 1:1 to Playit UDP range on LAN IP; optional/deferred hardened Ktor web panel (M4B).
-- [ ] **M5 — Management & polish**: `ServerDocumentsProvider` (canonical containment + live LevelDB write-lock on `<runningServer>/worlds/*/db/*`), pack/world import, OLED Desk Host Mode, strictly read-only lifecycle-gated hardware telemetry (`SharingStarted.WhileSubscribed(0)` + `RESUMED`), release prep.
+- [x] **M2 (Prompt 1B-2) — `feat/m2-runtime-engine` (Runtime, Service, BDS & Networking Core)**:
+      `ArtifactManifest` pinned to published `runtime-assets-v1` digests; `ArchiveExtractor` (pure-Kotlin Apache Commons Compress Tar/Zip Slip–safe extraction, logical symlink-parent guard, Ubuntu virtual-root symlinks, byte-copied hardlinks, bomb caps, `0755`/`0644` bit stripping); `RuntimeProvisioner` (streaming HTTPS + constant-time `MessageDigest.isEqual` + on-demand `playitd` `0700`); `ProotRuntimeEngine` + `BedrockVanillaAdapter` (rootfs hygiene, sanitized guest env, Box64 v0.4.4 `BALANCED`/`FAST`/`SAFE` presets, auto-seccomp `PROOT_NO_SECCOMP=1` fallback, one-shot diagnostics & redaction); `StdinCommandSanitizer`, `ConsoleRingBuffer` (2,000-line O(1) parsers + throttled snapshots), `CrashWatchdog` (`137` LMKD vs Phantom Process Killer, `139` cache wipe + `SAFE` retry, 3-in-5m halt), `ServerManager`, `ServerForegroundService` (`specialUse` API 34+ guard, immutable PendingIntents, chronometer notification, WakeLock/WifiLock), read-only cold-Flow `DeviceTelemetryRepository`; `BdsVersionManager` (Mojang + Bedrock-OSS catalogs, Akamai headers + HTTP/1.1 retry fallback, Zip Slip check, `worlds/` pre-upgrade zip backup + strict user-data preservation) & `ServerPropertiesStore` (lossless parser + Vanilla-Safe diff optimizer); `NetherNetConfigValidator`, `NetworkDiagnosticsManager`, and `PlayitTunnelManager` (`0600` TOML secret, native launch + DNS-only PRoot fallback). **Verified 49/49 unit tests, 0 lint errors, 0 Kotlin warnings, `:app:assembleDebug` green.**
+- [ ] **M3 — Compose UI & Server Management Shell**: Server list & `ServerRepository` persistence (DataStore/JSON), Setup & Provisioning wizard (runtime download + `runSelfCheck()` + BDS version installer), Dashboard (Status, Start/Stop, **Copy Address pill only** — zero QR/ZXing), Live Console screen (`ConsoleRingBuffer.observeSnapshots()` + `StdinCommandSanitizer` + quick actions), Vanilla-Safe config sheet, Diagnostics report exporter.
+- [ ] **M4 — Networking Polish & Optional Web Panel (M4B optional/deferred)**: Playit setup & dual-tunnel UI wiring, LAN IPv4 drift prompt + manual `checkPublicIpAndReachability()` button, `/v1/join` health indicator; optional/deferred hardened Ktor web panel (M4B).
+- [ ] **M5 — Storage, OLED Mode & Release Prep**: `ServerDocumentsProvider` (canonical containment under `filesDir/servers/` + live LevelDB write-lock via `ServerManager.isLiveLockedPath`), `.mcpack`/`.mcaddon`/`.mcworld` import using `ArchiveExtractor`, OLED Desk Host Mode, UI card telemetry (`DeviceTelemetryRepository` collected via `SharingStarted.WhileSubscribed(0)` + `collectAsStateWithLifecycle(Lifecycle.State.RESUMED)`), release build verification.
 
 ## Directory map
 
@@ -34,18 +35,29 @@ Read this first on every fresh chat. Update the checklist, directory map, and no
 │   └── wrapper/
 └── app/
     ├── build.gradle.kts                     # arm64-v8a, minSdk 28 / targetSdk 28 / compileSdk 36, public-safe signing
-    ├── proguard-rules.pro
+    ├── proguard-rules.pro                   # kotlinx.serialization keeps (core.model & bds)
     └── src/
         ├── main/
-        │   ├── AndroidManifest.xml
-        │   ├── res/                         # Soft Graphite dark theme, strings, adaptive monochrome launcher icon
+        │   ├── AndroidManifest.xml          # specialUse ServerForegroundService, signature receiver perm, network_security_config
+        │   ├── res/
+        │   │   ├── drawable/                # ic_launcher_foreground, ic_launcher_background, ic_stat_bedrock_host
+        │   │   ├── values/                  # Soft Graphite dark theme, strings, notification/FGS labels
+        │   │   └── xml/                     # network_security_config.xml (cleartext localhost/127.0.0.1 only)
         │   └── java/com/ishikawamodz/bedrockhost/
+        │       ├── bds/                     # BdsVersionModels, ServerPropertiesStore, BdsVersionManager
         │       ├── core/model/              # ServerType, Box64Preset, NetworkMode, ServerState, ServerInstance, RuntimeDiagnostics
         │       ├── core/theme/              # Soft Graphite & Cobalt M3 palette, Typography + tnum numeric styles
-        │       ├── runtime/                 # RuntimeEngine, RuntimeProvider, ServerEngineAdapter interfaces
+        │       ├── network/                 # NetherNetConfigValidator, NetworkDiagnosticsManager, PlayitTunnelManager
+        │       ├── runtime/                 # ArtifactManifest, ArchiveExtractor, PosixOps, RuntimeProvisioner, ProotRuntimeEngine, BedrockVanillaAdapter + interfaces
+        │       ├── service/                 # StdinCommandSanitizer, ConsoleRingBuffer, CrashWatchdog, ServerManager, ServerForegroundService
+        │       ├── telemetry/               # DeviceTelemetryRepository (strictly read-only cold Flows)
         │       └── ui/                      # Edge-to-edge MainActivity & HostScaffoldShell
         └── test/java/com/ishikawamodz/bedrockhost/
-            └── core/                        # CoreModelsTest & ThemePaletteTest (10/10 green)
+            ├── bds/                         # BdsVersionManagerTest, ServerPropertiesStoreTest
+            ├── core/                        # CoreModelsTest, ThemePaletteTest
+            ├── network/                     # NetherNetAndDiagnosticsTest, PlayitTunnelManagerTest
+            ├── runtime/                     # JvmPosixOps, ArtifactManifestTest, RuntimeProvisionerAndArchiveTest, Box64AndProotEngineTest
+            └── service/                     # StdinCommandSanitizerTest, ConsoleRingBufferTest, CrashWatchdogAndServerManagerTest
 ```
 
 ## Build environment probe (M0, 2026-12-12, cloud VM x86_64)
@@ -53,35 +65,24 @@ Read this first on every fresh chat. Update the checklist, directory map, and no
 | Tool | Result |
 |---|---|
 | `java -version` | OpenJDK 21.0.13 (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64`) |
-| `gradle` | `/usr/share/gradle/bin/gradle` — Gradle 8.8 (too old for AGP 8.9; use the wrapper ≥ 8.11.1 from M1) |
-| `android` | not found (no `android skills add`; android/skills were shallow-cloned instead) |
-| `sdkmanager` | `/opt/android-sdk/cmdline-tools/latest/bin/sdkmanager` |
-| `adb` | `/opt/android-sdk/platform-tools/adb` (1.0.41) |
-| `curl` / `unzip` / `sha256sum` / `readelf` | present (curl 8.5.0, UnZip 6.00, GNU readelf 2.42) |
-| `patchelf` | **not found** (`sudo apt-get install patchelf` if RPATH fixes are needed) |
+| `gradle` | `/usr/share/gradle/bin/gradle` — Gradle 8.8 (use `./gradlew` via `gradle_run.py`) |
+| `sdkmanager` / `adb` | `/opt/android-sdk/cmdline-tools/latest/bin/sdkmanager`, `/opt/android-sdk/platform-tools/adb` |
+| `curl` / `unzip` / `sha256sum` / `readelf` | present |
 | `$ANDROID_HOME` | `/opt/android-sdk` |
-| `$ANDROID_SDK_ROOT` | unset |
 | SDK platforms | `android-34`, `android-35`, `android-36` |
 | SDK build-tools | `33.0.2`, `34.0.0`, `35.0.0` |
-| NDK | not installed (not needed: prebuilt binaries) |
 
-## Next Steps (Push & Trigger Native Runtime Asset CI)
+## Handoff Notes for Milestone 3
 
-1. Push the milestone branch and verify `Android CI` passes on GitHub:
-   ```sh
-   git push -u origin feat/m1-scaffold-ci
-   ```
-2. Trigger `build-runtime-assets.yml` (either directly from the branch, or after merging PR to `main` / pushing tag `runtime-assets-v1`):
-   ```sh
-   gh workflow run build-runtime-assets.yml --ref feat/m1-scaffold-ci
-   ```
-3. Confirm GitHub Release `runtime-assets-v1` publishes all 6 assets before starting **M2 (Prompt 1B-2)** so SHA-256 digests and sizes can be pinned into `ArtifactManifest`:
-   - `libproot.so`
-   - `libproot_loader.so`
-   - `ubuntu-24.04-bds-rootfs-arm64.tar.gz`
-   - `playitd-linux-aarch64`
-   - `SHA256SUMS`
-   - `runtime-manifest.json`
+1. **Published native assets (`runtime-assets-v1`):** Release `runtime-assets-v1` is live on GitHub with all 6 assets (`libproot.so`, `libproot_loader.so`, `ubuntu-24.04-bds-rootfs-arm64.tar.gz`, `playitd-linux-aarch64`, `SHA256SUMS`, `runtime-manifest.json`), and digests/sizes are pinned in `ArtifactManifest.kt`. CI (`android-ci.yml`) fetches `libproot.so` + `libproot_loader.so` into `jniLibs/arm64-v8a/` automatically during builds.
+2. **Engine & service boundaries ready for UI wiring:**
+   - Instantiate `RuntimeProvisioner` with `OkHttpArtifactDownloader(okHttpClient)` and `ProotRuntimeEngine` for first-run rootfs setup + `runSelfCheck()`.
+   - Start/stop hosting via `ServerForegroundService.createStartIntent(...)` / `createStopIntent(...)` (using `ContextCompat.startForegroundService`), and observe live state via `ServerManagerRegistry.getOrNull()` (or bind a shared DI holder in `Application`).
+   - Collect `ConsoleRingBuffer.observeSnapshots()` ONLY while the Console screen is visible, and route all console inputs & quick actions through `ServerManager.sendCommand(...)` (`StdinCommandSanitizer`).
+   - Remember **Copy Address pill only** (zero QR / ZXing) and collect `DeviceTelemetryRepository` **only** inside visible Compose telemetry cards via `SharingStarted.WhileSubscribed(0)` + `collectAsStateWithLifecycle(Lifecycle.State.RESUMED)`.
+3. **Important implementation details preserved:**
+   - `ArchiveExtractor.extractZip()` uses Commons Compress `ZipFile` (central-directory metadata) so `unixMode` and `isUnixSymlink` are accurately enforced, and `safeResolve()` checks `assertNoSymlinkParents()` on the un-canonicalized logical path before `canonicalFile` to catch symlink-then-file chains.
+   - `DeviceTelemetryRepository.observeBattery()` uses `ContextCompat.RECEIVER_EXPORTED` on `ACTION_BATTERY_CHANGED` (system-protected sticky broadcast; avoids Android 15+ OEM drops on `RECEIVER_NOT_EXPORTED`), while `${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` is declared in `AndroidManifest.xml` for internal receivers.
 
 ## Notes
 

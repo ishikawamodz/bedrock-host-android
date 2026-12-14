@@ -17,12 +17,16 @@ data class RuntimeAssetSpec(
     val sha256: String,
     val downloadUrl: String?,
     val required: Boolean,
+    val expectedSizeBytes: Long? = null,
 ) {
     init {
         require(fileName.isNotBlank()) { "fileName must not be blank" }
         require(version.isNotBlank()) { "version must not be blank" }
         require(sha256.matches(Regex("^[0-9a-f]{64}$"))) {
             "sha256 must be a 64-character lowercase hex digest"
+        }
+        if (expectedSizeBytes != null) {
+            require(expectedSizeBytes > 0L) { "expectedSizeBytes must be positive" }
         }
     }
 }

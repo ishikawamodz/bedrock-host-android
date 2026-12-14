@@ -1,0 +1,270 @@
+package com.ishikawamodz.bedrockhost.service
+
+import android.os.BatteryManager
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.core.model.ServerState
+import com.ishikawamodz.bedrockhost.core.model.ServerType
+import com.ishikawamodz.bedrockhost.runtime.BedrockVanillaAdapter
+import com.ishikawamodz.bedrockhost.runtime.RuntimeEngine
+import com.ishikawamodz.bedrockhost.runtime.RuntimeExecResult
+import com.ishikawamodz.bedrockhost.runtime.RuntimeLaunchSpec
+import com.ishikawamodz.bedrockhost.runtime.RuntimeProcessHandle
+import com.ishikawamodz.bedrockhost.telemetry.DeviceTelemetryRepository
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class CrashWatchdogAndServerManagerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `CrashWatchdog distinguishes exit 137 LMKD vs Phantom Process Killer`() {
+        var currentReason = CrashWatchdog.REASON_LOW_MEMORY_CODE
+        val watchdog = CrashWatchdog(
+            exitReasonReader = { ProcessExitHint(reasonCode = currentReason) },
+            nowEpochMs = { 1_000_000L },
+        )
+
+        val lmkdDecision = watchdog.onProcessExited(137, userRequestedStop = false)
+        assertTrue(lmkdDecision is WatchdogDecision.NotifySigkill)
+        assertEquals(KillCause.LOW_MEMORY_LMKD, (lmkdDecision as WatchdogDecision.NotifySigkill).cause)
+
+        currentReason = 9 // REASON_SIGNALED / Phantom Process Killer
+        val phantomDecision = watchdog.onProcessExited(137, userRequestedStop = false)
+        assertTrue(phantomDecision is WatchdogDecision.NotifySigkill)
+        assertEquals(
+            KillCause.PHANTOM_PROCESS_KILLER,
+            (phantomDecision as WatchdogDecision.NotifySigkill).cause,
+        )
+    }
+
+    @Test
+    fun `CrashWatchdog handles exit 139 SIGSEGV SAFE recovery once and halts on 3 crashes in 5 minutes`() {
+        var now = 1_000_000L
+        val watchdog = CrashWatchdog(
+            nowEpochMs = { now },
+        )
+
+        // First 139 -> auto-prompt 1 retry in SAFE with cache wipe & DynaCache disabled
+        val first139 = watchdog.onProcessExited(139, userRequestedStop = false)
+        assertTrue(first139 is WatchdogDecision.RecoverSigsegv)
+        val recover = first139 as WatchdogDecision.RecoverSigsegv
+        assertTrue(recover.wipeBox64Cache)
+        assertTrue(recover.disableDynaCacheNextLaunch)
+        assertEquals(Box64Preset.SAFE, recover.retryPreset)
+        assertTrue(recover.autoPromptRetry)
+
+        // Second 139 in same streak -> Halt (never loops retry)
+        now += 10_000L
+        val second139 = watchdog.onProcessExited(139, userRequestedStop = false)
+        assertTrue(second139 is WatchdogDecision.Halt)
+
+        // Reset and verify 3 generic crashes in 5m triggers Halt, while >5m expires old crashes
+        watchdog.reset()
+        now = 2_000_000L
+        assertTrue(watchdog.onProcessExited(1, false) is WatchdogDecision.RecordCrash)
+        now += 100_000L // t = +100s
+        assertTrue(watchdog.onProcessExited(1, false) is WatchdogDecision.RecordCrash)
+        now += 210_000L // t = +310s (>5m after crash 1, 210s after crash 2)
+        val thirdAfterGap = watchdog.onProcessExited(1, false)
+        assertTrue(thirdAfterGap is WatchdogDecision.RecordCrash)
+        assertEquals(2, (thirdAfterGap as WatchdogDecision.RecordCrash).crashCountInWindow)
+
+        now += 5_000L // 3rd crash within active 5-minute window
+        val halted = watchdog.onProcessExited(1, false)
+        assertTrue(halted is WatchdogDecision.Halt)
+
+        // Clean exit resets streak
+        assertNull(watchdog.onProcessExited(0, userRequestedStop = false))
+    }
+
+    @Test
+    fun `ServerManager wipes Box64 cache on 139 crash and forces SAFE no-DynaCache options on retry`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv-139")
+            File(serverDir, "bedrock_server").writeText("elf")
+            val cacheDir = tempFolder.newFolder("box64_cache")
+            val staleCache = File(cacheDir, "cached_block.bin").apply { writeText("corrupt") }
+
+            val launches = mutableListOf<RuntimeLaunchSpec>()
+            val engine = object : RuntimeEngine {
+                override val id = "fake"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    launches += spec
+                    val exit = CompletableDeferred<Int>()
+                    if (launches.size == 1) {
+                        exit.complete(139)
+                    } else {
+                        exit.complete(0)
+                    }
+                    return object : RuntimeProcessHandle {
+                        override val pid = 200L + launches.size
+                        override val outputLines = emptyFlow<String>()
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) = Unit
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() = Unit
+                    }
+                }
+
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) =
+                    RuntimeExecResult(0, "", "")
+
+                override suspend fun probeDiagnostics() =
+                    RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = engine,
+                commandSanitizer = StdinCommandSanitizer::sanitize,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val manager = ServerManager(
+                adapter = adapter,
+                box64CacheDir = cacheDir,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val instance = ServerInstance(
+                id = "srv-139",
+                name = "Crash Test",
+                box64Preset = Box64Preset.BALANCED,
+                createdAtEpochMs = 1L,
+            )
+
+            manager.startServer(instance, serverDir.absolutePath)
+            testScheduler.advanceUntilIdle()
+
+            assertFalse("Stale Box64 cache file must be wiped on 139", staleCache.exists())
+            assertTrue(manager.runtimeState.value.dynaCacheDisabledForRecovery)
+            assertEquals(Box64Preset.SAFE, manager.runtimeState.value.presetOverride)
+            assertTrue(manager.runtimeState.value.pendingRecovery is WatchdogDecision.RecoverSigsegv)
+
+            // Retry launch uses SAFE + BOX64_DYNACACHE=0
+            manager.startServer(instance, serverDir.absolutePath)
+            testScheduler.advanceUntilIdle()
+            assertEquals(2, launches.size)
+            assertEquals("0", launches[1].environment["BOX64_DYNACACHE"])
+            assertEquals("2", launches[1].environment["BOX64_DYNAREC_STRONGMEM"])
+            manager.shutdown()
+        }
+
+    @Test
+    fun `BedrockVanillaAdapter escalates stop to SIGTERM then SIGKILL when server ignores stop command`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv-hang")
+            File(serverDir, "bedrock_server").writeText("elf")
+            val events = mutableListOf<String>()
+
+            val engine = object : RuntimeEngine {
+                override val id = "fake-hang"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    val exit = CompletableDeferred<Int>()
+                    return object : RuntimeProcessHandle {
+                        override val pid = 777L
+                        override val outputLines = kotlinx.coroutines.flow.flow {
+                            emit("[INFO] Server started.")
+                        }
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) {
+                            events += "stdin:$line"
+                            // Ignore 'stop' to force escalation
+                        }
+                        override fun destroy() {
+                            events += "sigterm"
+                            // Ignore SIGTERM too to force SIGKILL
+                        }
+                        override fun destroyForcibly() {
+                            events += "sigkill"
+                            exit.complete(137)
+                        }
+                    }
+                }
+
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) =
+                    RuntimeExecResult(0, "", "")
+
+                override suspend fun probeDiagnostics() =
+                    RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = engine,
+                commandSanitizer = StdinCommandSanitizer::sanitize,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val instance = ServerInstance(id = "srv-hang", name = "Hang", createdAtEpochMs = 1L)
+            adapter.start(com.ishikawamodz.bedrockhost.runtime.ServerStartRequest(instance, serverDir.absolutePath))
+            val stopRes = adapter.stop(gracefulTimeoutMs = 20L)
+            assertTrue(stopRes.isSuccess)
+            assertEquals(listOf("stdin:stop", "sigterm", "sigkill"), events)
+            assertEquals(ServerState.Stopped, adapter.state.value)
+        }
+
+    @Test
+    fun `ServerManager checks live lock containment and sanitizes commands`() = runTest {
+        val fakeAdapter = object : com.ishikawamodz.bedrockhost.runtime.ServerEngineAdapter {
+            override val serverType = ServerType.BEDROCK_VANILLA
+            override val state = MutableStateFlow<ServerState>(
+                ServerState.Running(pid = 10L, startedAtEpochMs = 1L),
+            )
+            override val logLines = MutableSharedFlow<com.ishikawamodz.bedrockhost.runtime.ServerLogLine>()
+            val sent = mutableListOf<String>()
+
+            override suspend fun start(request: com.ishikawamodz.bedrockhost.runtime.ServerStartRequest) =
+                Result.success(Unit)
+
+            override suspend fun stop(gracefulTimeoutMs: Long) = Result.success(Unit)
+            override suspend fun sendCommand(rawCommand: String): Result<Unit> {
+                sent += rawCommand
+                return Result.success(Unit)
+            }
+
+            override suspend fun updateConfig(
+                serverDirectoryPath: String,
+                patch: com.ishikawamodz.bedrockhost.runtime.ServerConfigPatch,
+            ) = Result.success(Unit)
+
+            override fun isLiveLockedPath(relativePath: String) =
+                relativePath.startsWith("worlds/") && relativePath.contains("/db/")
+        }
+
+        val manager = ServerManager(adapter = fakeAdapter, ioDispatcher = Dispatchers.Unconfined)
+        assertTrue(manager.sendCommand("say hi\nstop").isFailure)
+        assertTrue(fakeAdapter.sent.isEmpty())
+
+        assertTrue(manager.sendCommand("  list  ").isSuccess)
+        assertEquals(listOf("list"), fakeAdapter.sent)
+        manager.shutdown()
+    }
+
+    @Test
+    fun `DeviceTelemetryRepository parses read-only battery extras accurately`() {
+        val telemetry = DeviceTelemetryRepository.parseBatteryExtras(
+            level = 84,
+            scale = 100,
+            temperatureTenthsC = 365,
+            status = BatteryManager.BATTERY_STATUS_CHARGING,
+            plugged = BatteryManager.BATTERY_PLUGGED_USB,
+        )
+        assertEquals(84, telemetry.percent)
+        assertEquals(36.5f, telemetry.temperatureCelsius, 0.01f)
+        assertTrue(telemetry.isCharging)
+    }
+}

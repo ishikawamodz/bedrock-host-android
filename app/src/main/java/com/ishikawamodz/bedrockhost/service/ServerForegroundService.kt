@@ -1,0 +1,376 @@
+package com.ishikawamodz.bedrockhost.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import com.ishikawamodz.bedrockhost.R
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.NetworkMode
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.core.model.ServerState
+import com.ishikawamodz.bedrockhost.runtime.AndroidDnsServerProvider
+import com.ishikawamodz.bedrockhost.runtime.AndroidPosixOps
+import com.ishikawamodz.bedrockhost.runtime.BedrockVanillaAdapter
+import com.ishikawamodz.bedrockhost.runtime.ProotRuntimeEngine
+import com.ishikawamodz.bedrockhost.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Foreground host service supervising the active Bedrock Dedicated Server process.
+ *
+ * Security & lifecycle invariants:
+ * - `android:exported="false"`, `START_NOT_STICKY`
+ * - Immediately calls `startForeground` on every `onStartCommand` (preventing
+ *   `ForegroundServiceDidNotStartInTimeException`), stopping cleanly on null/unknown
+ *   intents when no server is running.
+ * - API 34+ `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` overload guarded by `SDK_INT`.
+ * - Immutable PendingIntents with explicit component targets (`android-intent-security`).
+ * - Zero-polling chronometer notification (`setUsesChronometer(true)` + `setWhen`).
+ * - Holds WakeLock and low-latency Wi-Fi lock strictly while hosting.
+ */
+class ServerForegroundService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.ishikawamodz.bedrockhost.action.START_SERVER"
+        const val ACTION_STOP = "com.ishikawamodz.bedrockhost.action.STOP_SERVER"
+
+        const val EXTRA_SERVER_ID = "extra_server_id"
+        const val EXTRA_SERVER_NAME = "extra_server_name"
+        const val EXTRA_SERVER_DIR = "extra_server_dir"
+        const val EXTRA_IPV4_PORT = "extra_ipv4_port"
+        const val EXTRA_PRESET = "extra_preset"
+        const val EXTRA_NETWORK_MODE = "extra_network_mode"
+
+        const val NOTIFICATION_CHANNEL_ID = "bedrock_host_server"
+        const val NOTIFICATION_ID = 1001
+
+        fun createStartIntent(
+            context: Context,
+            instance: ServerInstance,
+            serverDirectoryPath: String,
+        ): Intent {
+            return Intent(context, ServerForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_SERVER_ID, instance.id)
+                putExtra(EXTRA_SERVER_NAME, instance.name)
+                putExtra(EXTRA_SERVER_DIR, serverDirectoryPath)
+                putExtra(EXTRA_IPV4_PORT, instance.ipv4Port)
+                putExtra(EXTRA_PRESET, instance.box64Preset.name)
+                putExtra(EXTRA_NETWORK_MODE, instance.networkMode.name)
+            }
+        }
+
+        fun createStopIntent(context: Context): Intent {
+            return Intent(context, ServerForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+        }
+
+        fun areNotificationsEnabled(context: Context): Boolean {
+            return NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var stateObserverJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var activeServerManager: ServerManager? = null
+    private var startedEpochMs: Long = System.currentTimeMillis()
+    private var activeServerTitle: String = ""
+    private var activePort: Int = 19132
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+        activeServerManager = getOrCreateServerManager()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val manager = activeServerManager ?: getOrCreateServerManager().also { activeServerManager = it }
+        manager.setNotificationsEnabled(areNotificationsEnabled(this))
+        val action = intent?.action
+
+        // Always promote immediately to foreground to satisfy Android 8+/14+ FGS timing.
+        val label = intent?.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() }
+            ?: activeServerTitle.ifBlank { getString(R.string.app_name) }
+        val port = intent?.getIntExtra(EXTRA_IPV4_PORT, activePort) ?: activePort
+        promoteToForeground(
+            buildHostingNotification(
+                serverName = label,
+                statusText = getString(R.string.notification_status_starting),
+                port = port,
+                startedAtMs = startedEpochMs,
+            ),
+        )
+
+        when (action) {
+            ACTION_START -> {
+                val serverId = intent.getStringExtra(EXTRA_SERVER_ID)?.takeIf { it.isNotBlank() }
+                val serverName = intent.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() }
+                val serverDir = intent.getStringExtra(EXTRA_SERVER_DIR)?.takeIf { it.isNotBlank() }
+                if (serverId == null || serverName == null || serverDir == null) {
+                    if (!manager.runtimeState.value.isRunningOrStarting) {
+                        stopGracefullyAndRelease()
+                    }
+                    return START_NOT_STICKY
+                }
+                val presetName = intent.getStringExtra(EXTRA_PRESET)
+                val preset = Box64Preset.entries.firstOrNull { it.name == presetName } ?: Box64Preset.BALANCED
+                val modeName = intent.getStringExtra(EXTRA_NETWORK_MODE)
+                val mode = NetworkMode.entries.firstOrNull { it.name == modeName } ?: NetworkMode.LAN_ONLY
+                val instance = ServerInstance(
+                    id = serverId,
+                    name = serverName,
+                    ipv4Port = port.coerceIn(1, 65535),
+                    networkMode = mode,
+                    box64Preset = preset,
+                    createdAtEpochMs = System.currentTimeMillis(),
+                )
+                startedEpochMs = System.currentTimeMillis()
+                activeServerTitle = serverName
+                activePort = instance.ipv4Port
+
+                acquireHostingLocks()
+                observeManagerState(manager)
+                serviceScope.launch {
+                    val result = manager.startServer(instance, serverDir)
+                    if (result.isFailure) {
+                        stopGracefullyAndRelease()
+                    }
+                }
+            }
+
+            ACTION_STOP -> {
+                serviceScope.launch {
+                    manager.stopServer()
+                    stopGracefullyAndRelease()
+                }
+            }
+
+            else -> {
+                if (!manager.runtimeState.value.isRunningOrStarting) {
+                    stopGracefullyAndRelease()
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        stateObserverJob?.cancel()
+        releaseHostingLocks()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun observeManagerState(manager: ServerManager) {
+        stateObserverJob?.cancel()
+        stateObserverJob = serviceScope.launch {
+            manager.runtimeState.collect { runtimeState ->
+                val serverName = runtimeState.activeServer?.name ?: activeServerTitle.ifBlank {
+                    getString(R.string.app_name)
+                }
+                val port = runtimeState.activeServer?.ipv4Port ?: activePort
+                when (val s = runtimeState.serverState) {
+                    is ServerState.Preparing -> updateNotification(
+                        serverName = serverName,
+                        statusText = s.step,
+                        port = port,
+                    )
+                    ServerState.Starting -> updateNotification(
+                        serverName = serverName,
+                        statusText = getString(R.string.notification_status_starting),
+                        port = port,
+                    )
+                    is ServerState.Running -> {
+                        startedEpochMs = s.startedAtEpochMs
+                        updateNotification(
+                            serverName = serverName,
+                            statusText = getString(
+                                R.string.notification_status_running,
+                                s.onlinePlayers,
+                                s.maxPlayers,
+                                port,
+                            ),
+                            port = port,
+                        )
+                    }
+                    ServerState.Stopping -> updateNotification(
+                        serverName = serverName,
+                        statusText = getString(R.string.notification_status_stopping),
+                        port = port,
+                    )
+                    ServerState.Stopped,
+                    is ServerState.Failed,
+                    -> stopGracefullyAndRelease()
+                }
+            }
+        }
+    }
+
+    private fun stopGracefullyAndRelease() {
+        releaseHostingLocks()
+        androidx.core.app.ServiceCompat.stopForeground(
+            this,
+            androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE,
+        )
+        stopSelf()
+    }
+
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(serverName: String, statusText: String, port: Int) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.notify(
+            NOTIFICATION_ID,
+            buildHostingNotification(serverName, statusText, port, startedEpochMs),
+        )
+    }
+
+    private fun buildHostingNotification(
+        serverName: String,
+        statusText: String,
+        port: Int,
+        startedAtMs: Long,
+    ): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val stopIntent = createStopIntent(this)
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_bedrock_host)
+            .setContentTitle(serverName)
+            .setContentText(statusText)
+            .setSubText("UDP/TCP $port")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setUsesChronometer(true)
+            .setWhen(startedAtMs)
+            .setContentIntent(openPendingIntent)
+            .addAction(0, getString(R.string.notification_action_stop), stopPendingIntent)
+            .build()
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val existing = nm.getNotificationChannel(NOTIFICATION_CHANNEL_ID)
+        if (existing != null) return
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.notification_channel_description)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun acquireHostingLocks() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bedrockhost:server_wakelock")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire(12L * 60L * 60L * 1000L)
+                }
+        }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "bedrockhost:server_wifilock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseHostingLocks() {
+        wakeLock?.let { lock ->
+            if (lock.isHeld) {
+                runCatching { lock.release() }
+            }
+        }
+        wakeLock = null
+
+        wifiLock?.let { lock ->
+            if (lock.isHeld) {
+                runCatching { lock.release() }
+            }
+        }
+        wifiLock = null
+    }
+
+    private fun getOrCreateServerManager(): ServerManager {
+        ServerManagerRegistry.getOrNull()?.let { return it }
+        val appContext = applicationContext
+        val nativeLibDir = File(appContext.applicationInfo.nativeLibraryDir)
+        val engine = ProotRuntimeEngine(
+            filesDir = appContext.filesDir,
+            cacheDir = appContext.cacheDir,
+            nativeLibraryDir = nativeLibDir,
+            posixOps = AndroidPosixOps,
+            dnsServerProvider = AndroidDnsServerProvider(appContext),
+            memoryInfoProvider = ProotRuntimeEngine.defaultMemoryProvider(appContext),
+        )
+        val adapter = BedrockVanillaAdapter(
+            runtimeEngine = engine,
+        )
+        val manager = ServerManager(
+            adapter = adapter,
+            watchdog = CrashWatchdog(AndroidHistoricalExitReasonReader(appContext)),
+            box64CacheDir = engine.box64CacheDir,
+        )
+        ServerManagerRegistry.register(manager)
+        return manager
+    }
+}
