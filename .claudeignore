@@ -1,0 +1,6 @@
+.gradle/
+build/
+app/build/
+.idea/
+app/src/main/jniLibs/
+runtime-cache/
