@@ -136,3 +136,39 @@ private fun TelemetryRow(
         )
     }
 }
+
+/**
+ * Compact status card rendered in place of [HardwareTelemetryCard] when Lean Host Mode
+ * is active while hosting so [com.ishikawamodz.bedrockhost.telemetry.VisibilityGatedTelemetrySource]
+ * has zero active collectors.
+ */
+@Composable
+fun LeanHostTelemetryPausedCard(
+    modifier: Modifier = Modifier,
+) {
+    SectionCard(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Hardware telemetry paused (Lean Host Mode)",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            StatusPill(
+                text = "Lean Mode",
+                containerColor = BedrockColors.CobaltMuted,
+                borderColor = BedrockColors.CobaltAccent,
+                textColor = BedrockColors.TextPrimary,
+            )
+        }
+        Text(
+            text = "Battery, RAM, and storage sampling plus Home mini-output are paused while hosting to reduce in-app UI overhead.",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}

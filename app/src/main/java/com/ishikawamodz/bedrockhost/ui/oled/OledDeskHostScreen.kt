@@ -206,6 +206,7 @@ fun OledDeskHostScreen(
     onToggleSustainedPerformance: (Boolean) -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    leanHostModeEnabled: Boolean = false,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -219,6 +220,9 @@ fun OledDeskHostScreen(
     val latestOnExit by rememberUpdatedState(onExit)
     var displayState by remember { mutableStateOf(OledDisplayController.initialState()) }
     var nowMinuteTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var sessionSustainedOverride by remember { mutableStateOf<Boolean?>(null) }
+    val effectiveSustainedPerformance = sessionSustainedOverride
+        ?: (sustainedPerformancePreferred || leanHostModeEnabled)
 
     LaunchedEffect(
         lifecycleOwner,
@@ -288,9 +292,9 @@ fun OledDeskHostScreen(
         }
     }
 
-    LaunchedEffect(window, sustainedSupported, sustainedPerformancePreferred) {
+    LaunchedEffect(window, sustainedSupported, effectiveSustainedPerformance) {
         if (window != null && sustainedSupported) {
-            runCatching { window.setSustainedPerformanceMode(sustainedPerformancePreferred) }
+            runCatching { window.setSustainedPerformanceMode(effectiveSustainedPerformance) }
         }
     }
 
@@ -310,7 +314,7 @@ fun OledDeskHostScreen(
         maxPlayers = runningState?.maxPlayers ?: 0,
         startedAtEpochMs = runningState?.startedAtEpochMs,
         sustainedPerformanceSupported = sustainedSupported,
-        sustainedPerformanceEnabled = sustainedPerformancePreferred,
+        sustainedPerformanceEnabled = effectiveSustainedPerformance,
     )
 
     OledDeskHostContent(
@@ -333,6 +337,7 @@ fun OledDeskHostScreen(
         },
         onToggleSustainedPerformance = { enabled ->
             displayState = OledDisplayController.onSustainedPerfInteracted(displayState)
+            sessionSustainedOverride = enabled
             onToggleSustainedPerformance(enabled)
         },
         onExit = onExit,

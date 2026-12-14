@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.ishikawamodz.bedrockhost.bds.GameplayQuickPreset
 import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
 import com.ishikawamodz.bedrockhost.bds.PropertyLine
 import com.ishikawamodz.bedrockhost.bds.ServerPropertiesDocument
@@ -62,6 +63,7 @@ data class ConfigUiState(
     val document: ServerPropertiesDocument = ServerPropertiesDocument(),
     val rawText: String = "",
     val hasUnsavedChanges: Boolean = false,
+    val stagedPresetHint: String? = null,
     val rawValidationError: String? = null,
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
     val dynaCacheSizeBytes: Long = 0L,
@@ -74,6 +76,7 @@ private data class ConfigLocalState(
     val document: ServerPropertiesDocument = ServerPropertiesDocument(),
     val rawText: String = "",
     val hasUnsavedChanges: Boolean = false,
+    val stagedPresetHint: String? = null,
     val rawValidationError: String? = null,
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
     val dynaCacheSizeBytes: Long = 0L,
@@ -114,6 +117,7 @@ class ConfigViewModel(
             document = if (isLoadedForSelected) local.document else ServerPropertiesDocument(),
             rawText = if (isLoadedForSelected) local.rawText else "",
             hasUnsavedChanges = if (isLoadedForSelected) local.hasUnsavedChanges else false,
+            stagedPresetHint = if (isLoadedForSelected) local.stagedPresetHint else null,
             rawValidationError = if (isLoadedForSelected) local.rawValidationError else null,
             vanillaSafePreview = if (isLoadedForSelected) local.vanillaSafePreview else VanillaSafeDiffPreviewState(),
             dynaCacheSizeBytes = local.dynaCacheSizeBytes,
@@ -140,6 +144,7 @@ class ConfigViewModel(
                     document = doc,
                     rawText = doc.serialize(),
                     hasUnsavedChanges = false,
+                    stagedPresetHint = null,
                     rawValidationError = null,
                     vanillaSafePreview = VanillaSafeDiffPreviewState(),
                     dynaCacheSizeBytes = cacheBytes,
@@ -224,6 +229,27 @@ class ConfigViewModel(
         }
     }
 
+    fun stageGameplayPreset(preset: GameplayQuickPreset) {
+        val current = localState.value
+        val selectedId = uiState.value.selectedServer?.id ?: return
+        if (current.loadedForServerId != selectedId) return
+        val baseDoc = if (current.editorMode == ConfigEditorMode.RAW) {
+            ServerPropertiesStore.parse(current.rawText)
+        } else {
+            current.document
+        }
+        val updatedDoc = baseDoc.withProperties(ServerPropertiesStore.gameplayPresetOverrides(preset))
+        localState.update {
+            it.copy(
+                document = updatedDoc,
+                rawText = updatedDoc.serialize(),
+                hasUnsavedChanges = true,
+                stagedPresetHint = "${preset.displayName} preset staged — tap Save, then restart BDS",
+                rawValidationError = null,
+            )
+        }
+    }
+
     fun saveProperties() {
         val state = uiState.value
         val server = state.selectedServer ?: return
@@ -248,10 +274,12 @@ class ConfigViewModel(
             val writeResult = withContext(ioDispatcher) {
                 runCatching {
                     val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
-                    ServerPropertiesStore.writeAtomic(propsFile, docToSave)
+                    val hadExisting = propsFile.isFile
+                    ServerPropertiesStore.writeAtomicWithBackup(propsFile, docToSave)
+                    hadExisting
                 }
             }
-            writeResult.onSuccess {
+            writeResult.onSuccess { backupCreated ->
                 syncPortsToInstance(server.id, docToSave)
                 localState.update { prev ->
                     if (prev.loadedForServerId == server.id) {
@@ -259,13 +287,20 @@ class ConfigViewModel(
                             document = docToSave,
                             rawText = docToSave.serialize(),
                             hasUnsavedChanges = false,
+                            stagedPresetHint = null,
                             rawValidationError = null,
                         )
                     } else {
                         prev
                     }
                 }
-                messages.trySend("Saved server.properties")
+                messages.trySend(
+                    if (backupCreated) {
+                        "Saved server.properties • Safety copy kept as server.properties.bak"
+                    } else {
+                        "Saved server.properties"
+                    },
+                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 messages.trySend(err.message ?: "Failed to save server.properties")
@@ -323,7 +358,7 @@ class ConfigViewModel(
             val writeResult = withContext(ioDispatcher) {
                 runCatching {
                     val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
-                    ServerPropertiesStore.writeAtomic(propsFile, updatedDoc)
+                    ServerPropertiesStore.writeAtomicWithBackup(propsFile, updatedDoc)
                 }
             }
             writeResult.onSuccess {
@@ -334,6 +369,7 @@ class ConfigViewModel(
                             document = updatedDoc,
                             rawText = updatedDoc.serialize(),
                             hasUnsavedChanges = false,
+                            stagedPresetHint = null,
                             vanillaSafePreview = VanillaSafeDiffPreviewState(visible = false),
                         )
                     } else {

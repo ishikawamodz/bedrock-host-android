@@ -102,4 +102,85 @@ class ServerPropertiesStoreTest {
         assertEquals(listOf("server-name"), entryKeys)
         assertEquals(raw, doc.serialize())
     }
+
+    @Test
+    fun `gameplayPresetOverrides and previewGameplayPreset produce exact Survival, Creative, and Light diffs`() {
+        val baseDoc = ServerPropertiesStore.parse(
+            """
+            server-name=Test
+            gamemode=adventure
+            difficulty=hard
+            allow-cheats=true
+            view-distance=32
+            tick-distance=8
+            max-players=20
+            compression-algorithm=zlib
+            compression-threshold=1
+            content-log-file-enabled=true
+            """.trimIndent() + "\n",
+        )
+
+        val survivalDiffs = ServerPropertiesStore.previewGameplayPreset(baseDoc, GameplayQuickPreset.SURVIVAL)
+        assertEquals(
+            listOf(
+                PropertyDiffEntry("gamemode", "adventure", "survival"),
+                PropertyDiffEntry("difficulty", "hard", "normal"),
+                PropertyDiffEntry("allow-cheats", "true", "false"),
+            ),
+            survivalDiffs,
+        )
+
+        val creativeDiffs = ServerPropertiesStore.previewGameplayPreset(baseDoc, GameplayQuickPreset.CREATIVE)
+        assertEquals(
+            listOf(
+                PropertyDiffEntry("gamemode", "adventure", "creative"),
+                PropertyDiffEntry("difficulty", "hard", "peaceful"),
+            ),
+            creativeDiffs,
+        )
+        assertEquals(
+            mapOf(
+                "gamemode" to "creative",
+                "difficulty" to "peaceful",
+                "allow-cheats" to "true",
+            ),
+            ServerPropertiesStore.gameplayPresetOverrides(GameplayQuickPreset.CREATIVE),
+        )
+
+        val lightDiffs = ServerPropertiesStore.previewGameplayPreset(baseDoc, GameplayQuickPreset.LIGHT)
+        assertEquals(
+            listOf(
+                PropertyDiffEntry("view-distance", "32", "12"),
+                PropertyDiffEntry("tick-distance", "8", "4"),
+                PropertyDiffEntry("max-players", "20", "6"),
+                PropertyDiffEntry("compression-algorithm", "zlib", "snappy"),
+                PropertyDiffEntry("compression-threshold", "1", "256"),
+                PropertyDiffEntry("content-log-file-enabled", "true", "false"),
+            ),
+            lightDiffs,
+        )
+    }
+
+    @Test
+    fun `writeAtomicWithBackup preserves prior content in server properties bak before replacing`() {
+        val dir = tempFolder.newFolder("props-backup")
+        val propsFile = File(dir, "server.properties")
+        val backupFile = File(dir, "server.properties.bak")
+
+        val v1 = "# Header v1\nserver-name=First\ngamemode=survival\n"
+        ServerPropertiesStore.writeAtomicWithBackup(propsFile, ServerPropertiesStore.parse(v1))
+        assertEquals(v1, propsFile.readText())
+        assertTrue("No .bak created when file did not previously exist", !backupFile.exists())
+
+        val v2 = "# Header v1\nserver-name=Second\ngamemode=creative\n"
+        ServerPropertiesStore.writeAtomicWithBackup(propsFile, ServerPropertiesStore.parse(v2))
+        assertEquals(v2, propsFile.readText())
+        assertTrue(backupFile.isFile)
+        assertEquals(v1, backupFile.readText())
+
+        val v3 = "# Header v1\nserver-name=Third\ngamemode=survival\n"
+        ServerPropertiesStore.writeAtomicWithBackup(propsFile, ServerPropertiesStore.parse(v3))
+        assertEquals(v3, propsFile.readText())
+        assertEquals(v2, backupFile.readText())
+    }
 }

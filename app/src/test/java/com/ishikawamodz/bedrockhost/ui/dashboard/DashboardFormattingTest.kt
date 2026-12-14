@@ -122,4 +122,44 @@ class DashboardFormattingTest {
         assertEquals("cool-server.gl.at.ply.gg:19132", playitState.activeAddress)
         assertEquals("Playit Public Tunnel Address", playitState.activeAddressSubtitle)
     }
+
+    @Test
+    fun `DashboardUiState isLeanHostActive defaults false and activates only while selected server is Preparing, Starting, or Running`() {
+        val server = ServerInstance(
+            id = "srv-lean",
+            name = "Lean SMP",
+            createdAtEpochMs = 1_000L,
+        )
+        val defaultState = DashboardUiState(selectedServer = server)
+        assertFalse(defaultState.leanHostModeEnabled)
+        assertFalse(defaultState.isLeanHostActive)
+
+        val stoppedLean = defaultState.copy(
+            leanHostModeEnabled = true,
+            runtimeState = com.ishikawamodz.bedrockhost.service.ServerRuntimeState(
+                activeServer = server,
+                serverState = com.ishikawamodz.bedrockhost.core.model.ServerState.Stopped,
+            ),
+        )
+        assertFalse(stoppedLean.isLeanHostActive)
+
+        val runningLean = stoppedLean.copy(
+            runtimeState = stoppedLean.runtimeState.copy(
+                serverState = com.ishikawamodz.bedrockhost.core.model.ServerState.Running(
+                    pid = 12L,
+                    startedAtEpochMs = 2_000L,
+                    onlinePlayers = 1,
+                    maxPlayers = 10,
+                ),
+            ),
+        )
+        assertTrue(runningLean.isLeanHostActive)
+
+        val stoppingLean = stoppedLean.copy(
+            runtimeState = stoppedLean.runtimeState.copy(
+                serverState = com.ishikawamodz.bedrockhost.core.model.ServerState.Stopping,
+            ),
+        )
+        assertFalse(stoppingLean.isLeanHostActive)
+    }
 }

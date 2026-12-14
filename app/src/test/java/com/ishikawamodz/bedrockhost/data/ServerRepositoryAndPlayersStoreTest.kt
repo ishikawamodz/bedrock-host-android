@@ -168,5 +168,71 @@ class ServerRepositoryAndPlayersStoreTest {
         assertEquals(1, decoded.servers.size)
         assertEquals(Box64Preset.BALANCED, decoded.servers.single().box64Preset)
         assertEquals("Default", decoded.servers.single().box64Preset.displayName)
+        // Backward-compatible defaults for M4.5B fields omitted from legacy snapshots
+        assertFalse(decoded.onboardingCompleted)
+        assertFalse(decoded.leanHostModeEnabled)
+        assertFalse(decoded.autoOledOnServerStart)
+        assertEquals(DEFAULT_CONSOLE_MACROS, decoded.consoleMacros)
+        assertFalse(decoded.settingsFor("srv-legacy").autoStartPlayitOnBoot)
     }
+
+    @Test
+    fun `ServerRepository persists onboarding, Lean Mode, Auto-OLED, Auto-Playit, and validated ConsoleMacros`() =
+        runTest {
+            val repo = ServerRepository(
+                store = InMemoryHostStateStore(),
+                serversRootDir = tempFolder.newFolder("servers-m45b"),
+                nowEpochMs = { 20_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val initial = repo.ensureDefaultServerIfEmpty()
+            val serverId = initial.selectedServer!!.id
+
+            assertFalse(initial.onboardingCompleted)
+            assertFalse(initial.leanHostModeEnabled)
+            assertFalse(initial.autoOledOnServerStart)
+            assertFalse(initial.settingsFor(serverId).autoStartPlayitOnBoot)
+            assertEquals(
+                listOf("time set day", "weather clear", "list", "reload", "save query"),
+                initial.consoleMacros.map { it.command },
+            )
+
+            repo.setOnboardingCompleted(true)
+            repo.setLeanHostModeEnabled(true)
+            repo.setAutoOledOnServerStart(true)
+            repo.updateServerSettings(serverId) { it.copy(autoStartPlayitOnBoot = true) }
+
+            val updated = repo.snapshot.first()
+            assertTrue(updated.onboardingCompleted)
+            assertTrue(updated.leanHostModeEnabled)
+            assertTrue(updated.autoOledOnServerStart)
+            assertTrue(updated.settingsFor(serverId).autoStartPlayitOnBoot)
+
+            // Invalid macro commands containing newlines / control chars are rejected
+            val badNewline = repo.saveConsoleMacros(
+                listOf(ConsoleMacro("m1", "Bad", "say hi\nstop")),
+            )
+            assertTrue(badNewline.isFailure)
+            val badControl = repo.saveConsoleMacros(
+                listOf(ConsoleMacro("m2", "BadEsc", "say \u001b[31mhi")),
+            )
+            assertTrue(badControl.isFailure)
+            // Original defaults remain untouched after failed save
+            assertEquals(DEFAULT_CONSOLE_MACROS, repo.snapshot.first().consoleMacros)
+
+            // Valid custom macros persist cleanly
+            val custom = listOf(
+                ConsoleMacro("m-noon", "  Noon  ", "  time set noon  "),
+                ConsoleMacro("m-rain", "Rain", "weather rain"),
+            )
+            val savedMacros = repo.saveConsoleMacros(custom).getOrThrow()
+            assertEquals("Noon", savedMacros[0].label)
+            assertEquals("time set noon", savedMacros[0].command)
+            assertEquals(savedMacros, repo.snapshot.first().consoleMacros)
+
+            // Reset restores DEFAULT_CONSOLE_MACROS
+            val reset = repo.resetConsoleMacros()
+            assertEquals(DEFAULT_CONSOLE_MACROS, reset)
+            assertEquals(DEFAULT_CONSOLE_MACROS, repo.snapshot.first().consoleMacros)
+        }
 }

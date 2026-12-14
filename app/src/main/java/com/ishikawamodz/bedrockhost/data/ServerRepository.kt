@@ -11,6 +11,7 @@ import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerType
 import com.ishikawamodz.bedrockhost.network.PlayitTunnelMode
+import com.ishikawamodz.bedrockhost.service.StdinCommandSanitizer
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +30,75 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 @Serializable
+data class ConsoleMacro(
+    val id: String,
+    val label: String,
+    val command: String,
+)
+
+val DEFAULT_CONSOLE_MACROS: List<ConsoleMacro> = listOf(
+    ConsoleMacro(id = "macro-day", label = "Day", command = "time set day"),
+    ConsoleMacro(id = "macro-clear-weather", label = "Clear Weather", command = "weather clear"),
+    ConsoleMacro(id = "macro-list", label = "List", command = "list"),
+    ConsoleMacro(id = "macro-reload", label = "Reload", command = "reload"),
+    ConsoleMacro(id = "macro-save-query", label = "Save Query", command = "save query"),
+)
+
+object ConsoleMacroValidator {
+    const val MAX_LABEL_LENGTH = 32
+    const val MAX_MACROS = 32
+
+    fun validate(label: String, command: String, id: String = UUID.randomUUID().toString()): Result<ConsoleMacro> {
+        for (i in label.indices) {
+            val c = label[i]
+            if (c == '\n' || c == '\r' || c.isISOControl() || c == '\u2028' || c == '\u2029') {
+                return Result.failure(
+                    IllegalArgumentException("Macro label contains forbidden control character at index $i"),
+                )
+            }
+        }
+        val cleanLabel = label.trim()
+        if (cleanLabel.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Macro label must not be blank"))
+        }
+        if (cleanLabel.length > MAX_LABEL_LENGTH) {
+            return Result.failure(
+                IllegalArgumentException("Macro label must be 1–$MAX_LABEL_LENGTH characters"),
+            )
+        }
+        val sanitizedCommand = StdinCommandSanitizer.sanitize(command).getOrElse {
+            return Result.failure(it)
+        }
+        val cleanId = id.trim().ifEmpty { UUID.randomUUID().toString() }
+        return Result.success(
+            ConsoleMacro(
+                id = cleanId,
+                label = cleanLabel,
+                command = sanitizedCommand,
+            ),
+        )
+    }
+
+    fun validateAll(macros: List<ConsoleMacro>): Result<List<ConsoleMacro>> {
+        if (macros.size > MAX_MACROS) {
+            return Result.failure(IllegalArgumentException("Maximum $MAX_MACROS macros allowed"))
+        }
+        val seenIds = hashSetOf<String>()
+        val validated = ArrayList<ConsoleMacro>(macros.size)
+        for (macro in macros) {
+            val clean = validate(macro.label, macro.command, macro.id).getOrElse {
+                return Result.failure(it)
+            }
+            val uniqueId = if (seenIds.add(clean.id)) clean.id else UUID.randomUUID().toString().also {
+                seenIds.add(it)
+            }
+            validated += clean.copy(id = uniqueId)
+        }
+        return Result.success(validated)
+    }
+}
+
+@Serializable
 data class ServerSettings(
     val dynaCacheEnabled: Boolean = true,
     val dynarecPause: Boolean = false,
@@ -41,6 +111,7 @@ data class ServerSettings(
     val playitTunnelMode: PlayitTunnelMode = PlayitTunnelMode.NETHERNET_WITH_SIGNALING,
     val playitPublicAddress: String = "",
     val playitAssignedUdpRange: String = "",
+    val autoStartPlayitOnBoot: Boolean = false,
     val publicAddressOverride: String = "",
     val lastKnownLanIpv4: String? = null,
 )
@@ -56,6 +127,10 @@ data class HostStoreSnapshot(
     val lastSelfCheckOutput: String? = null,
     val lastSelfCheckSucceeded: Boolean? = null,
     val lastSelfCheckDegradedNoSeccomp: Boolean = false,
+    val onboardingCompleted: Boolean = false,
+    val leanHostModeEnabled: Boolean = false,
+    val autoOledOnServerStart: Boolean = false,
+    val consoleMacros: List<ConsoleMacro> = DEFAULT_CONSOLE_MACROS,
 ) {
     val selectedServer: ServerInstance?
         get() = servers.firstOrNull { it.id == selectedServerId } ?: servers.firstOrNull()
@@ -356,6 +431,31 @@ class ServerRepository(
 
     suspend fun setSustainedPerformancePreferred(enabled: Boolean) {
         store.update { it.copy(sustainedPerformancePreferred = enabled) }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        store.update { it.copy(onboardingCompleted = completed) }
+    }
+
+    suspend fun setLeanHostModeEnabled(enabled: Boolean) {
+        store.update { it.copy(leanHostModeEnabled = enabled) }
+    }
+
+    suspend fun setAutoOledOnServerStart(enabled: Boolean) {
+        store.update { it.copy(autoOledOnServerStart = enabled) }
+    }
+
+    suspend fun saveConsoleMacros(macros: List<ConsoleMacro>): Result<List<ConsoleMacro>> {
+        val validated = ConsoleMacroValidator.validateAll(macros).getOrElse {
+            return Result.failure(it)
+        }
+        store.update { it.copy(consoleMacros = validated) }
+        return Result.success(validated)
+    }
+
+    suspend fun resetConsoleMacros(): List<ConsoleMacro> {
+        store.update { it.copy(consoleMacros = DEFAULT_CONSOLE_MACROS) }
+        return DEFAULT_CONSOLE_MACROS
     }
 
     suspend fun toggleChecklistItem(itemId: String, completed: Boolean) {

@@ -1,5 +1,8 @@
 package com.ishikawamodz.bedrockhost.ui.console
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fitInside
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,8 +24,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -43,10 +49,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.WindowInsetsRulers
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,12 +65,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.bds.PlayerPermissionLevel
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
+import com.ishikawamodz.bedrockhost.data.ConsoleMacro
 import com.ishikawamodz.bedrockhost.service.ConsoleLine
 import com.ishikawamodz.bedrockhost.service.ConsoleLineTag
 import com.ishikawamodz.bedrockhost.ui.components.BedrockIcons
 import com.ishikawamodz.bedrockhost.ui.components.SectionCard
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
+import com.ishikawamodz.bedrockhost.ui.files.SaveFileRequest
+import com.ishikawamodz.bedrockhost.ui.files.SaveToDeviceContract
+import com.ishikawamodz.bedrockhost.ui.files.shareStagedFile
 import com.ishikawamodz.bedrockhost.ui.navigation.ConsoleSubTab
+import kotlinx.coroutines.launch
 
 @Composable
 fun ConsoleAndPlayersScreen(
@@ -73,8 +86,18 @@ fun ConsoleAndPlayersScreen(
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val selectedServerId = state.selectedServer?.id
+
+    val saveLogLauncher = rememberLauncherForActivityResult(
+        contract = SaveToDeviceContract(),
+    ) { targetUri: Uri? ->
+        if (targetUri != null) {
+            viewModel.saveSanitizedLogToSafUri(context.applicationContext, targetUri)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.messageEvents.collect { msg ->
@@ -133,9 +156,33 @@ fun ConsoleAndPlayersScreen(
                         val lastSeq = lines.lastOrNull()?.sequenceId ?: state.clearedAfterSequenceId
                         viewModel.onClearConsoleView(lastSeq)
                     },
+                    onShareSanitizedLog = {
+                        scope.launch {
+                            viewModel.prepareSanitizedLogForShare()
+                                .onSuccess { stagedFile ->
+                                    if (!shareStagedFile(context, stagedFile, "text/plain")) {
+                                        onShowMessage("No compatible app found to share console log")
+                                    }
+                                }
+                                .onFailure { err ->
+                                    onShowMessage(err.message ?: "Failed to prepare sanitized console log")
+                                }
+                        }
+                    },
+                    onSaveSanitizedLog = {
+                        saveLogLauncher.launch(
+                            SaveFileRequest(
+                                suggestedFileName = ConsolePlayersViewModel.suggestedLogFileName(),
+                                mimeType = "text/plain",
+                            ),
+                        )
+                    },
                     onCommandInputChange = viewModel::onCommandInputChange,
                     onSendCommand = viewModel::sendCurrentCommand,
                     onQuickCommand = viewModel::sendQuickCommand,
+                    onUpsertMacro = viewModel::upsertMacro,
+                    onDeleteMacro = viewModel::deleteMacro,
+                    onResetMacros = viewModel::resetMacrosToDefaults,
                 )
             }
 
@@ -168,8 +215,17 @@ fun ConsoleTabContent(
     onSendCommand: () -> Unit,
     onQuickCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onShareSanitizedLog: () -> Unit = {},
+    onSaveSanitizedLog: () -> Unit = {},
+    onUpsertMacro: (existingId: String?, label: String, command: String) -> Result<ConsoleMacro> = { _, _, _ ->
+        Result.failure(IllegalStateException("Not wired"))
+    },
+    onDeleteMacro: (String) -> Unit = {},
+    onResetMacros: () -> Unit = {},
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
+    var showExportLogsDialog by remember { mutableStateOf(false) }
+    var showManageMacrosDialog by remember { mutableStateOf(false) }
 
     val filteredLines = remember(
         lines,
@@ -255,6 +311,14 @@ fun ConsoleTabContent(
                     } else {
                         BedrockColors.TextSecondary
                     },
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            IconButton(onClick = { showExportLogsDialog = true }) {
+                Icon(
+                    imageVector = BedrockIcons.Share,
+                    contentDescription = "Share or export sanitized logs",
+                    tint = BedrockColors.TextSecondary,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -361,13 +425,14 @@ fun ConsoleTabContent(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf("list", "reload", "save query", "stop").forEach { cmd ->
+            state.consoleMacros.forEach { macro ->
                 AssistChip(
-                    onClick = { onQuickCommand(cmd) },
+                    onClick = { onQuickCommand(macro.command) },
                     label = {
                         Text(
-                            text = cmd,
+                            text = macro.label,
                             style = BedrockNumericStyles.labelNumeric,
                             maxLines = 1,
                             softWrap = false,
@@ -376,6 +441,49 @@ fun ConsoleTabContent(
                     enabled = state.canSendCommands,
                 )
             }
+            AssistChip(
+                onClick = { onQuickCommand("stop") },
+                label = {
+                    Text(
+                        text = "stop",
+                        style = BedrockNumericStyles.labelNumeric,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+                enabled = state.canSendCommands,
+                colors = AssistChipDefaults.assistChipColors(
+                    containerColor = BedrockColors.StatusErrorContainer,
+                    labelColor = BedrockColors.StatusError,
+                    disabledContainerColor = BedrockColors.StatusErrorContainer.copy(alpha = 0.45f),
+                    disabledLabelColor = BedrockColors.StatusError.copy(alpha = 0.55f),
+                ),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (state.canSendCommands) {
+                        BedrockColors.StatusError
+                    } else {
+                        BedrockColors.StatusError.copy(alpha = 0.4f)
+                    },
+                ),
+            )
+            AssistChip(
+                onClick = { showManageMacrosDialog = true },
+                leadingIcon = {
+                    Icon(
+                        imageVector = BedrockIcons.Edit,
+                        contentDescription = "Edit console macros",
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+                label = {
+                    Text(
+                        text = "Edit",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+            )
         }
 
         OutlinedTextField(
@@ -410,6 +518,31 @@ fun ConsoleTabContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 8.dp),
+        )
+    }
+
+    if (showExportLogsDialog) {
+        ExportConsoleLogsDialog(
+            lineCount = lines.size,
+            onShareLog = {
+                showExportLogsDialog = false
+                onShareSanitizedLog()
+            },
+            onSaveLog = {
+                showExportLogsDialog = false
+                onSaveSanitizedLog()
+            },
+            onDismiss = { showExportLogsDialog = false },
+        )
+    }
+
+    if (showManageMacrosDialog) {
+        ManageMacrosDialog(
+            macros = state.consoleMacros,
+            onUpsertMacro = onUpsertMacro,
+            onDeleteMacro = onDeleteMacro,
+            onResetDefaults = onResetMacros,
+            onDismiss = { showManageMacrosDialog = false },
         )
     }
 }
@@ -866,6 +999,248 @@ private fun AddPermissionDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun ExportConsoleLogsDialog(
+    lineCount: Int,
+    onShareLog: () -> Unit,
+    onSaveLog: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BedrockColors.GraphiteSurface,
+        title = { Text("Export Sanitized Console Logs") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Exports $lineCount buffered log line(s). Public IPs, LAN IPs, IPv6 addresses, and Playit secrets are automatically redacted before export.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BedrockColors.TextSecondary,
+                )
+                Button(
+                    onClick = onShareLog,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = BedrockIcons.Share,
+                        contentDescription = "Share Log",
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Share Log",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onSaveLog,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = BedrockIcons.Download,
+                        contentDescription = "Save Log to Device",
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Save Log to Device",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
+private fun ManageMacrosDialog(
+    macros: List<ConsoleMacro>,
+    onUpsertMacro: (existingId: String?, label: String, command: String) -> Result<ConsoleMacro>,
+    onDeleteMacro: (String) -> Unit,
+    onResetDefaults: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var labelDraft by remember { mutableStateOf("") }
+    var commandDraft by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BedrockColors.GraphiteSurface,
+        title = { Text("Manage Console Macros") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = if (editingId == null) "Add Macro" else "Edit Macro",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = BedrockColors.CobaltAccent,
+                )
+                OutlinedTextField(
+                    value = labelDraft,
+                    onValueChange = {
+                        labelDraft = it
+                        validationError = null
+                    },
+                    label = { Text("Chip Label (e.g. Day)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = commandDraft,
+                    onValueChange = {
+                        commandDraft = it
+                        validationError = null
+                    },
+                    label = { Text("BDS Command (e.g. time set day)") },
+                    textStyle = BedrockNumericStyles.labelNumeric,
+                    singleLine = true,
+                    isError = validationError != null,
+                    supportingText = validationError?.let { err -> { Text(err) } },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            onUpsertMacro(editingId, labelDraft, commandDraft)
+                                .onSuccess {
+                                    editingId = null
+                                    labelDraft = ""
+                                    commandDraft = ""
+                                    validationError = null
+                                }
+                                .onFailure { err ->
+                                    validationError = err.message ?: "Invalid macro"
+                                }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (editingId == null) "Add Macro" else "Update",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (editingId != null) {
+                        OutlinedButton(
+                            onClick = {
+                                editingId = null
+                                labelDraft = ""
+                                commandDraft = ""
+                                validationError = null
+                            },
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                if (macros.isEmpty()) {
+                    Text(
+                        text = "No custom macros configured. Tap Reset Defaults below to restore built-in macros.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = BedrockColors.TextSecondary,
+                    )
+                } else {
+                    macros.forEach { macro ->
+                        Surface(
+                            color = BedrockColors.GraphiteElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = macro.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = BedrockColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = macro.command,
+                                        style = BedrockNumericStyles.labelNumeric,
+                                        color = BedrockColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Row {
+                                    IconButton(
+                                        onClick = {
+                                            editingId = macro.id
+                                            labelDraft = macro.label
+                                            commandDraft = macro.command
+                                            validationError = null
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = BedrockIcons.Edit,
+                                            contentDescription = "Edit ${macro.label}",
+                                            tint = BedrockColors.CobaltAccent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (editingId == macro.id) {
+                                                editingId = null
+                                                labelDraft = ""
+                                                commandDraft = ""
+                                            }
+                                            onDeleteMacro(macro.id)
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = BedrockIcons.Delete,
+                                            contentDescription = "Delete ${macro.label}",
+                                            tint = BedrockColors.StatusError,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        },
+        dismissButton = {
+            TextButton(onClick = onResetDefaults) {
+                Text(
+                    text = "Reset Defaults",
+                    color = BedrockColors.TextSecondary,
+                )
+            }
         },
     )
 }

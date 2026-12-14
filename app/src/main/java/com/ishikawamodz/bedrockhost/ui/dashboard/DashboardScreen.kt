@@ -78,6 +78,7 @@ fun DashboardScreen(
     onNavigateToOsSurvival: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onAutoEnterOled: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -114,6 +115,7 @@ fun DashboardScreen(
                 context = context,
                 onNeedsRuntimeSetup = onShowRuntimeSetup,
                 onNeedsBdsVersion = onNavigateToVersions,
+                onAutoEnterOled = onAutoEnterOled,
             )
         },
         onStopClick = { viewModel.stopActiveServer(context) },
@@ -144,7 +146,11 @@ fun DashboardScreen(
         onClearWatchdogHalt = viewModel::clearWatchdogHalt,
         onDismissRecovery = viewModel::dismissRecoveryBanner,
         telemetryCard = {
-            HardwareTelemetryCard(telemetryFlow = viewModel.telemetryFlow)
+            if (state.isLeanHostActive) {
+                LeanHostTelemetryPausedCard()
+            } else {
+                HardwareTelemetryCard(telemetryFlow = viewModel.telemetryFlow)
+            }
         },
         modifier = modifier,
     )
@@ -419,10 +425,12 @@ fun DashboardContent(
                             selected = selected,
                             state = state,
                         )
-                        MiniLiveOutputWell(
-                            consoleSnapshotsFlow = consoleSnapshotsFlow,
-                            onNavigateToConsole = onNavigateToConsole,
-                        )
+                        if (!state.isLeanHostActive) {
+                            MiniLiveOutputWell(
+                                consoleSnapshotsFlow = consoleSnapshotsFlow,
+                                onNavigateToConsole = onNavigateToConsole,
+                            )
+                        }
                     }
                 }
 

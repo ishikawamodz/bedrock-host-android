@@ -93,6 +93,7 @@ fun NetworkScreen(
         onSavePlayitSecret = viewModel::savePlayitSecret,
         onClearPlayitSecret = viewModel::clearPlayitSecret,
         onSelectPlayitTunnelMode = viewModel::selectPlayitTunnelMode,
+        onSetAutoStartPlayitOnBoot = viewModel::setAutoStartPlayitOnBoot,
         onUpdatePlayitPublicAddressDraft = viewModel::updatePlayitPublicAddressDraft,
         onSavePlayitPublicAddress = viewModel::savePlayitPublicAddress,
         onUpdatePlayitUdpRangeDraft = viewModel::updatePlayitUdpRangeDraft,
@@ -121,6 +122,7 @@ fun NetworkScreenContent(
     onSavePlayitSecret: () -> Unit,
     onClearPlayitSecret: () -> Unit,
     onSelectPlayitTunnelMode: (PlayitTunnelMode) -> Unit,
+    onSetAutoStartPlayitOnBoot: (Boolean) -> Unit,
     onUpdatePlayitPublicAddressDraft: (String) -> Unit,
     onSavePlayitPublicAddress: () -> Unit,
     onUpdatePlayitUdpRangeDraft: (String) -> Unit,
@@ -608,6 +610,31 @@ fun NetworkScreenContent(
                                 text = "Uses BDS NetherNet signaling over TCP $port without requiring server-udp-ports.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = BedrockColors.TextSecondary,
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-start Playit tunnel on server boot",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = BedrockColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Automatically launches playitd when this server starts (requires saved secret).",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = BedrockColors.TextSecondary,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = state.serverSettings.autoStartPlayitOnBoot,
+                                onCheckedChange = onSetAutoStartPlayitOnBoot,
                             )
                         }
 
