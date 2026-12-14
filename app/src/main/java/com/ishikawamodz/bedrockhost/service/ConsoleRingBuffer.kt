@@ -32,6 +32,7 @@ data class ParsedLogSignals(
     val acceptingClients: Boolean = false,
     val signalingSignedIn: Boolean = false,
     val connectedPlayers: Set<String> = emptySet(),
+    val connectedPlayerXuids: Map<String, String> = emptyMap(),
     val scriptingLineCount: Int = 0,
     val totalLinesSeen: Long = 0L,
 )
@@ -52,6 +53,7 @@ class ConsoleRingBuffer(
     companion object {
         const val DEFAULT_CAPACITY = 2_000
         const val DEFAULT_THROTTLE_MS = 150L
+        private val XUID_MARKER_REGEX = Regex("""xuid:\s*(\d+)""", RegexOption.IGNORE_CASE)
     }
 
     private val lock = Any()
@@ -102,12 +104,29 @@ class ConsoleRingBuffer(
                 }
                 else -> prev.connectedPlayers
             }
+            val updatedXuids = when (tag) {
+                ConsoleLineTag.PLAYER_JOIN -> {
+                    val name = extractPlayerName(text, "Player connected:")
+                    val xuid = extractPlayerXuid(text)
+                    if (name != null && xuid != null) {
+                        prev.connectedPlayerXuids + (name to xuid)
+                    } else {
+                        prev.connectedPlayerXuids
+                    }
+                }
+                ConsoleLineTag.PLAYER_LEAVE -> {
+                    val name = extractPlayerName(text, "Player disconnected:")
+                    if (name != null) prev.connectedPlayerXuids - name else prev.connectedPlayerXuids
+                }
+                else -> prev.connectedPlayerXuids
+            }
 
             updatedSignals = ParsedLogSignals(
                 serverStarted = prev.serverStarted || tag == ConsoleLineTag.SERVER_STARTED,
                 acceptingClients = prev.acceptingClients || tag == ConsoleLineTag.ACCEPTING_CLIENTS,
                 signalingSignedIn = prev.signalingSignedIn || tag == ConsoleLineTag.SIGNALING_READY,
                 connectedPlayers = updatedPlayers,
+                connectedPlayerXuids = updatedXuids,
                 scriptingLineCount = prev.scriptingLineCount + if (tag == ConsoleLineTag.SCRIPTING) 1 else 0,
                 totalLinesSeen = prev.totalLinesSeen + 1L,
             )
@@ -171,5 +190,10 @@ class ConsoleRingBuffer(
         val commaIdx = after.indexOf(", xuid:", ignoreCase = true)
         val rawName = if (commaIdx >= 0) after.substring(0, commaIdx) else after
         return rawName.trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractPlayerXuid(line: String): String? {
+        val match = XUID_MARKER_REGEX.find(line) ?: return null
+        return match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
     }
 }

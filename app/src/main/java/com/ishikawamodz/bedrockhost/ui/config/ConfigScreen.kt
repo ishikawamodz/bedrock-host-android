@@ -1,0 +1,746 @@
+package com.ishikawamodz.bedrockhost.ui.config
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.fitInside
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.WindowInsetsRulers
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
+import com.ishikawamodz.bedrockhost.bds.PropertyLine
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
+import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
+import com.ishikawamodz.bedrockhost.ui.components.ActionBanner
+import com.ishikawamodz.bedrockhost.ui.components.SectionCard
+import com.ishikawamodz.bedrockhost.ui.components.StatusPill
+import com.ishikawamodz.bedrockhost.ui.components.formatBytes
+
+@Composable
+fun ConfigScreen(
+    viewModel: ConfigViewModel,
+    contentPadding: PaddingValues,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val serverId = state.selectedServer?.id
+
+    LaunchedEffect(Unit) {
+        viewModel.messageEvents.collect { msg ->
+            onShowMessage(msg)
+        }
+    }
+
+    LaunchedEffect(serverId) {
+        viewModel.loadForSelectedServer()
+    }
+
+    ConfigScreenContent(
+        state = state,
+        contentPadding = contentPadding,
+        onSelectSubSection = viewModel::selectSubSection,
+        onSelectEditorMode = viewModel::selectEditorMode,
+        onUpdateProperty = viewModel::updatePropertyValue,
+        onAddCustomProperty = { key, value ->
+            viewModel.addOrUpdateCustomProperty(key, value)
+                .onFailure { onShowMessage(it.message ?: "Invalid property") }
+        },
+        onUpdateRawText = viewModel::updateRawText,
+        onSaveProperties = viewModel::saveProperties,
+        onOpenVanillaSafePreview = viewModel::openVanillaSafePreview,
+        onDismissVanillaSafePreview = viewModel::dismissVanillaSafePreview,
+        onConfirmApplyVanillaSafe = viewModel::confirmApplyVanillaSafe,
+        onRequestBox64Preset = viewModel::requestBox64Preset,
+        onDismissFastPresetWarning = viewModel::dismissFastPresetWarning,
+        onConfirmFastPreset = viewModel::confirmFastPreset,
+        onSetDynaCacheEnabled = viewModel::setDynaCacheEnabled,
+        onSetDynarecPause = viewModel::setDynarecPause,
+        onSetLink2SymlinkEnabled = viewModel::setLink2SymlinkEnabled,
+        onSetForceNoSeccomp = viewModel::setForceNoSeccomp,
+        onClearDynaCache = viewModel::clearDynaCache,
+        modifier = modifier,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConfigScreenContent(
+    state: ConfigUiState,
+    contentPadding: PaddingValues,
+    onSelectSubSection: (ConfigSubSection) -> Unit,
+    onSelectEditorMode: (ConfigEditorMode) -> Unit,
+    onUpdateProperty: (key: String, value: String) -> Unit,
+    onAddCustomProperty: (key: String, value: String) -> Unit,
+    onUpdateRawText: (String) -> Unit,
+    onSaveProperties: () -> Unit,
+    onOpenVanillaSafePreview: () -> Unit,
+    onDismissVanillaSafePreview: () -> Unit,
+    onConfirmApplyVanillaSafe: () -> Unit,
+    onRequestBox64Preset: (Box64Preset) -> Unit,
+    onDismissFastPresetWarning: () -> Unit,
+    onConfirmFastPreset: () -> Unit,
+    onSetDynaCacheEnabled: (Boolean) -> Unit,
+    onSetDynarecPause: (Boolean) -> Unit,
+    onSetLink2SymlinkEnabled: (Boolean) -> Unit,
+    onSetForceNoSeccomp: (Boolean) -> Unit,
+    onClearDynaCache: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(contentPadding)
+            .consumeWindowInsets(contentPadding)
+            .fitInside(WindowInsetsRulers.Ime.current),
+    ) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            ConfigSubSection.entries.forEachIndexed { index, section ->
+                SegmentedButton(
+                    selected = state.subSection == section,
+                    onClick = { onSelectSubSection(section) },
+                    shape = SegmentedButtonDefaults.itemShape(
+                        index = index,
+                        count = ConfigSubSection.entries.size,
+                    ),
+                ) {
+                    Text(section.label)
+                }
+            }
+        }
+
+        when (state.subSection) {
+            ConfigSubSection.PROPERTIES -> PropertiesEditorSection(
+                state = state,
+                onSelectEditorMode = onSelectEditorMode,
+                onUpdateProperty = onUpdateProperty,
+                onAddCustomProperty = onAddCustomProperty,
+                onUpdateRawText = onUpdateRawText,
+                onSaveProperties = onSaveProperties,
+                onOpenVanillaSafePreview = onOpenVanillaSafePreview,
+            )
+
+            ConfigSubSection.ENGINE_BOX64 -> EngineBox64Section(
+                state = state,
+                onRequestBox64Preset = onRequestBox64Preset,
+                onSetDynaCacheEnabled = onSetDynaCacheEnabled,
+                onSetDynarecPause = onSetDynarecPause,
+                onSetLink2SymlinkEnabled = onSetLink2SymlinkEnabled,
+                onSetForceNoSeccomp = onSetForceNoSeccomp,
+                onClearDynaCache = onClearDynaCache,
+            )
+        }
+    }
+
+    if (state.vanillaSafePreview.visible) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onDismissVanillaSafePreview,
+            sheetState = sheetState,
+            containerColor = BedrockColors.GraphiteSurface,
+            contentColor = BedrockColors.TextPrimary,
+        ) {
+            VanillaSafeDiffSheetContent(
+                preview = state.vanillaSafePreview,
+                onDismiss = onDismissVanillaSafePreview,
+                onConfirmApply = onConfirmApplyVanillaSafe,
+            )
+        }
+    }
+
+    if (state.showFastPresetWarning) {
+        FastPresetWarningDialog(
+            onConfirm = onConfirmFastPreset,
+            onDismiss = onDismissFastPresetWarning,
+        )
+    }
+}
+
+@Composable
+private fun PropertiesEditorSection(
+    state: ConfigUiState,
+    onSelectEditorMode: (ConfigEditorMode) -> Unit,
+    onUpdateProperty: (String, String) -> Unit,
+    onAddCustomProperty: (String, String) -> Unit,
+    onUpdateRawText: (String) -> Unit,
+    onSaveProperties: () -> Unit,
+    onOpenVanillaSafePreview: () -> Unit,
+) {
+    var showAddPropDialog by remember { mutableStateOf(false) }
+    val entries = remember(state.document) {
+        state.document.lines.filterIsInstance<PropertyLine.Entry>()
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "vanilla-safe-card") {
+            SectionCard(
+                containerColor = BedrockColors.CobaltMuted.copy(alpha = 0.25f),
+                borderColor = BedrockColors.CobaltAccent,
+            ) {
+                Text(
+                    text = "Opt-In Performance Preset",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BedrockColors.TextPrimary,
+                )
+                Text(
+                    text = "Previews exact changes (compression-algorithm=snappy, compression-threshold=256, smart max-threads, content-log-file-enabled=false) before touching server.properties.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BedrockColors.TextSecondary,
+                )
+                Button(
+                    onClick = onOpenVanillaSafePreview,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Optimize (Vanilla-Safe)")
+                }
+            }
+        }
+
+        item(key = "properties-toolbar") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SingleChoiceSegmentedButtonRow {
+                        ConfigEditorMode.entries.forEachIndexed { index, mode ->
+                            SegmentedButton(
+                                selected = state.editorMode == mode,
+                                onClick = { onSelectEditorMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = ConfigEditorMode.entries.size,
+                                ),
+                            ) {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.editorMode == ConfigEditorMode.VISUAL) {
+                            OutlinedButton(onClick = { showAddPropDialog = true }) {
+                                Text("+ Key")
+                            }
+                        }
+                        Button(
+                            onClick = onSaveProperties,
+                            enabled = state.hasUnsavedChanges,
+                        ) {
+                            Text("Save")
+                        }
+                    }
+                }
+                if (state.isSelectedServerRunning) {
+                    Text(
+                        text = "Server is running: restart BDS after saving for changes to take effect.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.StatusWarning,
+                    )
+                }
+                state.rawValidationError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.StatusError,
+                    )
+                }
+            }
+        }
+
+        if (state.editorMode == ConfigEditorMode.RAW) {
+            item(key = "raw-editor") {
+                SectionCard {
+                    OutlinedTextField(
+                        value = state.rawText,
+                        onValueChange = onUpdateRawText,
+                        label = { Text("server.properties (raw lossless)") },
+                        textStyle = BedrockNumericStyles.labelNumeric,
+                        minLines = 14,
+                        maxLines = 28,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        } else {
+            if (entries.isEmpty()) {
+                item(key = "empty-props") {
+                    SectionCard {
+                        Text(
+                            text = "No server.properties entries loaded yet. Install BDS or apply Vanilla-Safe / + Key to create properties.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                items(
+                    items = entries,
+                    key = { "prop-${it.key}" },
+                ) { entry ->
+                    SectionCard {
+                        OutlinedTextField(
+                            value = entry.value,
+                            onValueChange = { next -> onUpdateProperty(entry.key, next) },
+                            label = {
+                                Text(
+                                    text = entry.key,
+                                    style = BedrockNumericStyles.labelNumeric,
+                                )
+                            },
+                            textStyle = BedrockNumericStyles.bodyNumeric,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddPropDialog) {
+        AddPropertyDialog(
+            onConfirm = { k, v ->
+                showAddPropDialog = false
+                onAddCustomProperty(k, v)
+            },
+            onDismiss = { showAddPropDialog = false },
+        )
+    }
+}
+
+@Composable
+fun VanillaSafeDiffSheetContent(
+    preview: VanillaSafeDiffPreviewState,
+    onDismiss: () -> Unit,
+    onConfirmApply: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = "Vanilla-Safe Optimization Diff",
+            style = MaterialTheme.typography.headlineMedium,
+            color = BedrockColors.TextPrimary,
+        )
+        Text(
+            text = "Targeted for ${preview.cpuCores} host CPU cores. Preserves all unrelated properties and comments.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = BedrockColors.TextSecondary,
+        )
+
+        if (preview.diffs.isEmpty()) {
+            SectionCard {
+                Text(
+                    text = "All Vanilla-Safe performance values are already applied.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BedrockColors.StatusOnline,
+                )
+            }
+        } else {
+            SectionCard {
+                preview.diffs.forEachIndexed { idx, diff ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = diff.key,
+                            style = BedrockNumericStyles.titleNumeric,
+                            color = BedrockColors.TextPrimary,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Before: ${diff.previousValue ?: "<unset>"}",
+                                style = BedrockNumericStyles.labelNumeric,
+                                color = BedrockColors.StatusWarning,
+                            )
+                            Text(
+                                text = "After: ${diff.newValue}",
+                                style = BedrockNumericStyles.labelNumeric,
+                                color = BedrockColors.StatusOnline,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Cancel")
+            }
+            Button(
+                onClick = onConfirmApply,
+                enabled = preview.diffs.isNotEmpty(),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Apply Diff")
+            }
+        }
+    }
+}
+
+@Composable
+private fun EngineBox64Section(
+    state: ConfigUiState,
+    onRequestBox64Preset: (Box64Preset) -> Unit,
+    onSetDynaCacheEnabled: (Boolean) -> Unit,
+    onSetDynarecPause: (Boolean) -> Unit,
+    onSetLink2SymlinkEnabled: (Boolean) -> Unit,
+    onSetForceNoSeccomp: (Boolean) -> Unit,
+    onClearDynaCache: () -> Unit,
+) {
+    val activePreset = state.selectedServer?.box64Preset ?: Box64Preset.BALANCED
+    val settings = state.serverSettings
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "box64-preset-card") {
+            SectionCard {
+                Text(
+                    text = "Box64 v0.4.4 DynaRec Preset",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BedrockColors.TextPrimary,
+                )
+                Text(
+                    text = "Uses exact upstream Box64 v0.4.4 variables. Changes apply on next server start/restart.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BedrockColors.TextSecondary,
+                )
+
+                Box64Preset.entries.forEach { preset ->
+                    val selected = activePreset == preset
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) BedrockColors.GraphiteElevated else BedrockColors.GraphiteBase,
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                selected && preset.requiresDataLossWarning -> BedrockColors.StatusWarning
+                                selected -> BedrockColors.CobaltAccent
+                                else -> BedrockColors.GraphiteBorder
+                            },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onRequestBox64Preset(preset) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = { onRequestBox64Preset(preset) },
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = preset.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = BedrockColors.TextPrimary,
+                                    )
+                                    if (preset == Box64Preset.BALANCED) {
+                                        StatusPill(
+                                            text = "Default",
+                                            containerColor = BedrockColors.CobaltMuted,
+                                            borderColor = BedrockColors.CobaltAccent,
+                                        )
+                                    } else if (preset.requiresDataLossWarning) {
+                                        StatusPill(
+                                            text = "Risky",
+                                            containerColor = BedrockColors.StatusErrorContainer,
+                                            borderColor = BedrockColors.StatusError,
+                                        )
+                                    }
+                                }
+                                val desc = when (preset) {
+                                    Box64Preset.BALANCED -> "BIGBLOCK=2, STRONGMEM=1, WEAKBARRIER=1, DynaCache on"
+                                    Box64Preset.FAST -> "BIGBLOCK=3, STRONGMEM=0 — highest speed, chunk corruption risk"
+                                    Box64Preset.SAFE -> "BIGBLOCK=0, STRONGMEM=2, SAFEFLAGS=2, DynaCache off"
+                                }
+                                Text(
+                                    text = desc,
+                                    style = BedrockNumericStyles.labelNumeric,
+                                    color = BedrockColors.TextSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "engine-flags-card") {
+            SectionCard {
+                Text(
+                    text = "PRoot & Box64 Runtime Flags",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BedrockColors.TextPrimary,
+                )
+                FlagSwitchRow(
+                    title = "BOX64_DYNACACHE",
+                    subtitle = "Cache translated JIT blocks (${formatBytes(state.dynaCacheSizeBytes)} used)",
+                    checked = settings.dynaCacheEnabled && activePreset != Box64Preset.SAFE,
+                    enabled = activePreset != Box64Preset.SAFE,
+                    onCheckedChange = onSetDynaCacheEnabled,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                FlagSwitchRow(
+                    title = "BOX64_DYNAREC_PAUSE",
+                    subtitle = "Throttle spinlocks via pause/yield handling",
+                    checked = settings.dynarecPause,
+                    onCheckedChange = onSetDynarecPause,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                FlagSwitchRow(
+                    title = "PRoot --link2symlink",
+                    subtitle = "Emulate hardlinks inside Android app storage (recommended)",
+                    checked = settings.link2SymlinkEnabled,
+                    onCheckedChange = onSetLink2SymlinkEnabled,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                FlagSwitchRow(
+                    title = "Manual PROOT_NO_SECCOMP",
+                    subtitle = "Force seccomp filter off (fallback only if kernel blocks seccomp)",
+                    checked = settings.forceNoSeccomp,
+                    onCheckedChange = onSetForceNoSeccomp,
+                )
+                if (settings.forceNoSeccomp) {
+                    ActionBanner(
+                        title = "Manual No-Seccomp Override Active",
+                        message = "Running without seccomp degrades PRoot syscall filtering performance.",
+                        containerColor = BedrockColors.GraphiteElevated,
+                        borderColor = BedrockColors.StatusWarning,
+                    )
+                }
+            }
+        }
+
+        item(key = "dynacache-clear-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Box64 DynaCache Storage",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = BedrockColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Current size: ${formatBytes(state.dynaCacheSizeBytes)}",
+                            style = BedrockNumericStyles.labelNumeric,
+                            color = BedrockColors.TextSecondary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onClearDynaCache,
+                        enabled = !state.isSelectedServerRunning,
+                    ) {
+                        Text("Clear DynaCache")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FastPresetWarningDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BedrockColors.GraphiteSurface,
+        title = {
+            Text(
+                text = "Enable Fast (Experimental) Preset?",
+                color = BedrockColors.StatusWarning,
+            )
+        },
+        text = {
+            Text(
+                "Fast mode disables ARM64 strong-memory emulation (BOX64_DYNAREC_STRONGMEM=0) and raises BIGBLOCK=3.\n\n" +
+                    "WARNING: On multi-threaded BDS worlds this can cause race conditions, crashes, or silent world/chunk data loss. Back up worlds/ before using.",
+                color = BedrockColors.TextPrimary,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BedrockColors.StatusErrorContainer,
+                    contentColor = BedrockColors.TextPrimary,
+                ),
+            ) {
+                Text("Enable Fast (Risk Data Loss)")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Keep Current Preset")
+            }
+        },
+    )
+}
+
+@Composable
+private fun FlagSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = BedrockNumericStyles.bodyNumeric,
+                color = BedrockColors.TextPrimary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = BedrockColors.TextSecondary,
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+@Composable
+private fun AddPropertyDialog(
+    onConfirm: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var key by remember { mutableStateOf("") }
+    var value by remember { mutableStateOf("") }
+    val valid = key.trim().isNotEmpty() && !key.contains('=') && !key.contains('\n') && !value.contains('\n')
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BedrockColors.GraphiteSurface,
+        title = { Text("Add / Set Property") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    label = { Text("Key (e.g. view-distance)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text("Value") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(key.trim(), value) },
+                enabled = valid,
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

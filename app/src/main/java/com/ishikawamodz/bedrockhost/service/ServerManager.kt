@@ -95,14 +95,19 @@ class ServerManager(
         }
 
         val currentSnapshot = _runtimeState.value
+        val sameServerAsPrior = currentSnapshot.activeServer?.id == instance.id
         val effectiveOptions = BedrockLaunchOptions(
-            dynaCacheEnabled = if (currentSnapshot.dynaCacheDisabledForRecovery) {
+            dynaCacheEnabled = if (sameServerAsPrior && currentSnapshot.dynaCacheDisabledForRecovery) {
                 false
             } else {
                 options.dynaCacheEnabled
             },
             dynarecPause = options.dynarecPause,
-            presetOverride = currentSnapshot.presetOverride ?: options.presetOverride,
+            presetOverride = if (sameServerAsPrior) {
+                currentSnapshot.presetOverride ?: options.presetOverride
+            } else {
+                options.presetOverride
+            },
         )
 
         if (adapter is BedrockVanillaAdapter) {
@@ -191,6 +196,16 @@ class ServerManager(
 
     fun clearPendingRecovery() {
         _runtimeState.update { it.copy(pendingRecovery = null) }
+    }
+
+    fun clearRecoveryOverrides() {
+        _runtimeState.update {
+            it.copy(
+                pendingRecovery = null,
+                dynaCacheDisabledForRecovery = false,
+                presetOverride = null,
+            )
+        }
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {

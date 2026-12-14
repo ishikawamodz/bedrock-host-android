@@ -50,6 +50,7 @@ class ServerForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.ishikawamodz.bedrockhost.action.START_SERVER"
         const val ACTION_STOP = "com.ishikawamodz.bedrockhost.action.STOP_SERVER"
+        const val ACTION_RESTART = "com.ishikawamodz.bedrockhost.action.RESTART_SERVER"
 
         const val EXTRA_SERVER_ID = "extra_server_id"
         const val EXTRA_SERVER_NAME = "extra_server_name"
@@ -57,6 +58,10 @@ class ServerForegroundService : Service() {
         const val EXTRA_IPV4_PORT = "extra_ipv4_port"
         const val EXTRA_PRESET = "extra_preset"
         const val EXTRA_NETWORK_MODE = "extra_network_mode"
+        const val EXTRA_DYNA_CACHE_ENABLED = "extra_dyna_cache_enabled"
+        const val EXTRA_DYNAREC_PAUSE = "extra_dynarec_pause"
+        const val EXTRA_LINK2SYMLINK_ENABLED = "extra_link2symlink_enabled"
+        const val EXTRA_FORCE_NO_SECCOMP = "extra_force_no_seccomp"
 
         const val NOTIFICATION_CHANNEL_ID = "bedrock_host_server"
         const val NOTIFICATION_ID = 1001
@@ -65,15 +70,66 @@ class ServerForegroundService : Service() {
             context: Context,
             instance: ServerInstance,
             serverDirectoryPath: String,
+            dynaCacheEnabled: Boolean = true,
+            dynarecPause: Boolean = false,
+            link2SymlinkEnabled: Boolean = true,
+            forceNoSeccomp: Boolean = false,
+        ): Intent {
+            return createActionIntent(
+                context = context,
+                actionName = ACTION_START,
+                instance = instance,
+                serverDirectoryPath = serverDirectoryPath,
+                dynaCacheEnabled = dynaCacheEnabled,
+                dynarecPause = dynarecPause,
+                link2SymlinkEnabled = link2SymlinkEnabled,
+                forceNoSeccomp = forceNoSeccomp,
+            )
+        }
+
+        fun createRestartIntent(
+            context: Context,
+            instance: ServerInstance,
+            serverDirectoryPath: String,
+            dynaCacheEnabled: Boolean = true,
+            dynarecPause: Boolean = false,
+            link2SymlinkEnabled: Boolean = true,
+            forceNoSeccomp: Boolean = false,
+        ): Intent {
+            return createActionIntent(
+                context = context,
+                actionName = ACTION_RESTART,
+                instance = instance,
+                serverDirectoryPath = serverDirectoryPath,
+                dynaCacheEnabled = dynaCacheEnabled,
+                dynarecPause = dynarecPause,
+                link2SymlinkEnabled = link2SymlinkEnabled,
+                forceNoSeccomp = forceNoSeccomp,
+            )
+        }
+
+        private fun createActionIntent(
+            context: Context,
+            actionName: String,
+            instance: ServerInstance,
+            serverDirectoryPath: String,
+            dynaCacheEnabled: Boolean,
+            dynarecPause: Boolean,
+            link2SymlinkEnabled: Boolean,
+            forceNoSeccomp: Boolean,
         ): Intent {
             return Intent(context, ServerForegroundService::class.java).apply {
-                action = ACTION_START
+                action = actionName
                 putExtra(EXTRA_SERVER_ID, instance.id)
                 putExtra(EXTRA_SERVER_NAME, instance.name)
                 putExtra(EXTRA_SERVER_DIR, serverDirectoryPath)
                 putExtra(EXTRA_IPV4_PORT, instance.ipv4Port)
                 putExtra(EXTRA_PRESET, instance.box64Preset.name)
                 putExtra(EXTRA_NETWORK_MODE, instance.networkMode.name)
+                putExtra(EXTRA_DYNA_CACHE_ENABLED, dynaCacheEnabled)
+                putExtra(EXTRA_DYNAREC_PAUSE, dynarecPause)
+                putExtra(EXTRA_LINK2SYMLINK_ENABLED, link2SymlinkEnabled)
+                putExtra(EXTRA_FORCE_NO_SECCOMP, forceNoSeccomp)
             }
         }
 
@@ -87,6 +143,14 @@ class ServerForegroundService : Service() {
             return NotificationManagerCompat.from(context).areNotificationsEnabled()
         }
     }
+
+    private data class StartIntentPayload(
+        val instance: ServerInstance,
+        val serverDir: String,
+        val options: com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions,
+        val link2SymlinkEnabled: Boolean,
+        val forceNoSeccomp: Boolean,
+    )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
@@ -124,36 +188,40 @@ class ServerForegroundService : Service() {
         )
 
         when (action) {
-            ACTION_START -> {
-                val serverId = intent.getStringExtra(EXTRA_SERVER_ID)?.takeIf { it.isNotBlank() }
-                val serverName = intent.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() }
-                val serverDir = intent.getStringExtra(EXTRA_SERVER_DIR)?.takeIf { it.isNotBlank() }
-                if (serverId == null || serverName == null || serverDir == null) {
+            ACTION_START,
+            ACTION_RESTART,
+            -> {
+                val payload = parseStartPayload(intent, port)
+                if (payload == null) {
                     if (!manager.runtimeState.value.isRunningOrStarting) {
                         stopGracefullyAndRelease()
                     }
                     return START_NOT_STICKY
                 }
-                val presetName = intent.getStringExtra(EXTRA_PRESET)
-                val preset = Box64Preset.entries.firstOrNull { it.name == presetName } ?: Box64Preset.BALANCED
-                val modeName = intent.getStringExtra(EXTRA_NETWORK_MODE)
-                val mode = NetworkMode.entries.firstOrNull { it.name == modeName } ?: NetworkMode.LAN_ONLY
-                val instance = ServerInstance(
-                    id = serverId,
-                    name = serverName,
-                    ipv4Port = port.coerceIn(1, 65535),
-                    networkMode = mode,
-                    box64Preset = preset,
-                    createdAtEpochMs = System.currentTimeMillis(),
-                )
+                val isRestart = action == ACTION_RESTART
                 startedEpochMs = System.currentTimeMillis()
-                activeServerTitle = serverName
-                activePort = instance.ipv4Port
+                activeServerTitle = payload.instance.name
+                activePort = payload.instance.ipv4Port
+
+                (application as? com.ishikawamodz.bedrockhost.BedrockHostApplication)
+                    ?.appContainer
+                    ?.prootRuntimeEngine
+                    ?.apply {
+                        enableLink2Symlink = payload.link2SymlinkEnabled
+                        forceNoSeccomp = payload.forceNoSeccomp
+                    }
 
                 acquireHostingLocks()
                 observeManagerState(manager)
                 serviceScope.launch {
-                    val result = manager.startServer(instance, serverDir)
+                    if (isRestart && manager.runtimeState.value.isRunningOrStarting) {
+                        manager.stopServer()
+                    }
+                    val result = manager.startServer(
+                        instance = payload.instance,
+                        serverDirectoryPath = payload.serverDir,
+                        options = payload.options,
+                    )
                     if (result.isFailure) {
                         stopGracefullyAndRelease()
                     }
@@ -174,6 +242,39 @@ class ServerForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun parseStartPayload(intent: Intent, fallbackPort: Int): StartIntentPayload? {
+        val serverId = intent.getStringExtra(EXTRA_SERVER_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val serverName = intent.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() } ?: return null
+        val serverDir = intent.getStringExtra(EXTRA_SERVER_DIR)?.takeIf { it.isNotBlank() } ?: return null
+        val presetName = intent.getStringExtra(EXTRA_PRESET)
+        val preset = Box64Preset.entries.firstOrNull { it.name == presetName } ?: Box64Preset.BALANCED
+        val modeName = intent.getStringExtra(EXTRA_NETWORK_MODE)
+        val mode = NetworkMode.entries.firstOrNull { it.name == modeName } ?: NetworkMode.LAN_ONLY
+        val dynaCacheEnabled = intent.getBooleanExtra(EXTRA_DYNA_CACHE_ENABLED, true)
+        val dynarecPause = intent.getBooleanExtra(EXTRA_DYNAREC_PAUSE, false)
+        val link2SymlinkEnabled = intent.getBooleanExtra(EXTRA_LINK2SYMLINK_ENABLED, true)
+        val forceNoSeccomp = intent.getBooleanExtra(EXTRA_FORCE_NO_SECCOMP, false)
+
+        val instance = ServerInstance(
+            id = serverId,
+            name = serverName,
+            ipv4Port = fallbackPort.coerceIn(1, 65535),
+            networkMode = mode,
+            box64Preset = preset,
+            createdAtEpochMs = System.currentTimeMillis(),
+        )
+        return StartIntentPayload(
+            instance = instance,
+            serverDir = serverDir,
+            options = com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions(
+                dynaCacheEnabled = dynaCacheEnabled,
+                dynarecPause = dynarecPause,
+            ),
+            link2SymlinkEnabled = link2SymlinkEnabled,
+            forceNoSeccomp = forceNoSeccomp,
+        )
     }
 
     override fun onDestroy() {
@@ -351,6 +452,10 @@ class ServerForegroundService : Service() {
     }
 
     private fun getOrCreateServerManager(): ServerManager {
+        (application as? com.ishikawamodz.bedrockhost.BedrockHostApplication)
+            ?.appContainer
+            ?.serverManager
+            ?.let { return it }
         ServerManagerRegistry.getOrNull()?.let { return it }
         val appContext = applicationContext
         val nativeLibDir = File(appContext.applicationInfo.nativeLibraryDir)
