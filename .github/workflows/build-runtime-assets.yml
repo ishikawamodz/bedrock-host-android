@@ -321,9 +321,7 @@ jobs:
             mkdir -p /usr/local/bin /usr/lib/box64-x86_64-linux-gnu /server /box64_cache /tmp
             chmod 0777 /tmp
 
-            find /usr/share/doc -mindepth 1 -maxdepth 1 -type d | while read -r docdir; do
-              find "$docdir" -mindepth 1 ! -name "copyright" -delete
-            done
+            find /usr/share/doc -mindepth 2 -maxdepth 2 \( ! -name "copyright" -o -type d \) -exec rm -rf {} +
             find /usr/share/doc -mindepth 1 -maxdepth 1 ! -type d -delete
             rm -rf /usr/share/man/* /var/lib/apt/* /var/cache/apt/* /var/cache/debconf/* /var/lib/dpkg/info/* /var/lib/dpkg/updates/* /var/lib/dpkg/triggers/* /var/lib/dpkg/status-old /var/lib/dpkg/available*
           '
