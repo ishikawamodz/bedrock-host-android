@@ -568,4 +568,44 @@ class RuntimeProvisionerAndArchiveTest {
             )
             assertEquals(listOf("identity", "identity"), seenAcceptEncoding)
         }
+
+    @Test
+    fun `ensureOptionalComponent PLAYIT_DAEMON_ARM64 does not clobber rootfs installState`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("files-opt")
+            val nativeLibDir = tempFolder.newFolder("native-opt")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            val playitBytes = "ELF-PLAYIT".toByteArray()
+            val playitSha = ArtifactManifest.bytesToHex(
+                MessageDigest.getInstance("SHA-256").digest(playitBytes),
+            )
+            val playitSpec = RuntimeAssetSpec(
+                id = RuntimeArtifactId.PLAYIT_DAEMON_ARM64,
+                fileName = "playitd",
+                version = "2.1.0",
+                sha256 = playitSha,
+                downloadUrl = "https://example.com/playitd",
+                required = false,
+            )
+
+            val downloader = ArtifactDownloader { _, _, out ->
+                out.write(playitBytes)
+                playitBytes.size.toLong()
+            }
+            val provisioner = RuntimeProvisioner(
+                filesDir = filesDir,
+                nativeLibraryDir = nativeLibDir,
+                downloader = downloader,
+                posixOps = JvmPosixOps(),
+                playitSpec = playitSpec,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            assertEquals(RuntimeInstallState.NotInstalled, provisioner.installState.value)
+            val res = provisioner.ensureOptionalComponent(RuntimeArtifactId.PLAYIT_DAEMON_ARM64)
+            assertTrue("Expected success: ${res.exceptionOrNull()}", res.isSuccess)
+            assertEquals(RuntimeInstallState.NotInstalled, provisioner.installState.value)
+        }
 }

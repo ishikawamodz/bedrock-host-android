@@ -116,10 +116,10 @@ object ServerPropertiesStore {
                 PropertyLine.CommentOrBlank(raw)
             } else {
                 val eqIndex = raw.indexOf('=')
-                if (eqIndex <= 0) {
+                val key = if (eqIndex > 0) raw.substring(0, eqIndex).trim() else ""
+                if (eqIndex <= 0 || key.isEmpty()) {
                     PropertyLine.CommentOrBlank(raw)
                 } else {
-                    val key = raw.substring(0, eqIndex).trim()
                     val value = raw.substring(eqIndex + 1)
                     PropertyLine.Entry(key = key, value = value)
                 }

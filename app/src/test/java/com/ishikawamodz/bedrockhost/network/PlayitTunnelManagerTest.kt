@@ -235,4 +235,63 @@ class PlayitTunnelManagerTest {
             assertEquals("192.168.1.45:30000-30004:30000-30004", dualMapping.format())
             manager.shutdown()
         }
+
+    @Test
+    fun `unexpected exit after startup transitions status to stopped with redacted error and retains recentLogs`() =
+        runBlocking {
+            val filesDir = tempFolder.newFolder("files-watch")
+            val cacheDir = tempFolder.newFolder("cache-watch")
+            val exitLatch = CountDownLatch(1)
+            val manager = PlayitTunnelManager(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                processExecutor = ProcessExecutor { _, _, _ ->
+                    object : ManagedChildProcess {
+                        override val pid = 8001L
+                        override val stdoutStream = ByteArrayInputStream(
+                            "connected tunnel endpoint super_secret_xyz\n".toByteArray(StandardCharsets.UTF_8),
+                        )
+                        override val stderrStream = ByteArrayInputStream(
+                            "fatal tunnel disconnect super_secret_xyz\n".toByteArray(StandardCharsets.UTF_8),
+                        )
+                        override val stdinStream = ByteArrayOutputStream()
+                        override fun waitForExit(): Int {
+                            exitLatch.await(2, TimeUnit.SECONDS)
+                            return 2
+                        }
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() {
+                            exitLatch.countDown()
+                        }
+                    }
+                },
+                posixOps = JvmPosixOps(),
+                startupProbeWindowMs = 60L,
+                ioDispatcher = Dispatchers.IO,
+            )
+            manager.playitDir.mkdirs()
+            manager.playitBinary.writeText("playitd")
+
+            val startRes = manager.start(
+                NetworkMode.PLAYIT,
+                PlayitTunnelConfig(secretKey = "super_secret_xyz"),
+            )
+            assertTrue(startRes.isSuccess)
+            assertTrue(manager.status.value.running)
+            assertTrue(manager.recentLogs.value.isNotEmpty())
+
+            // Simulate unexpected process exit after startup probe window
+            exitLatch.countDown()
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (manager.status.value.running && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L)
+            }
+
+            assertFalse(manager.status.value.running)
+            val lastErr = manager.status.value.lastError ?: ""
+            assertTrue(lastErr.contains("exited unexpectedly", ignoreCase = true))
+            assertFalse(lastErr.contains("super_secret_xyz"))
+            assertTrue(manager.recentLogs.value.all { !it.second.contains("super_secret_xyz") })
+            manager.shutdown()
+        }
 }

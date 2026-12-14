@@ -34,9 +34,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 
 @Immutable
 data class NetworkUiState(
@@ -93,6 +95,7 @@ class NetworkViewModel(
 ) : ViewModel() {
 
     val playitLogsFlow: Flow<String> = playitTunnelManager.logs
+    val playitRecentLogsFlow: StateFlow<List<Pair<Long, String>>> = playitTunnelManager.recentLogs
 
     private val localState = MutableStateFlow(NetworkLocalState())
     private val messages = Channel<String>(Channel.BUFFERED)
@@ -159,36 +162,37 @@ class NetworkViewModel(
                 acceptingClientsObserved = currentUi.acceptingClientsObserved,
             )
 
-            val prev = localState.value
-            val rehydrate = prev.hydratedForServerId != selected.id
-            localState.value = prev.copy(
-                lanIpv4 = lanIp,
-                activeNetwork = activeNet,
-                joinEndpointHealth = joinHealth,
-                playitBinaryInstalled = playitReady,
-                playitSecretConfigured = secretConfigured,
-                fixedUdpIpDraft = if (rehydrate) {
-                    settings.fixedUdpIpLiteral.ifBlank {
-                        if (activeNet.isWifiLanCapable) lanIp.orEmpty() else ""
-                    }
-                } else {
-                    prev.fixedUdpIpDraft
-                },
-                fixedUdpExtDraft = if (rehydrate) {
-                    settings.fixedUdpExternalRange.ifBlank { "${selected.ipv4Port}-${selected.ipv4Port}" }
-                } else {
-                    prev.fixedUdpExtDraft
-                },
-                fixedUdpIntDraft = if (rehydrate) {
-                    settings.fixedUdpInternalRange.ifBlank { "${selected.ipv4Port}-${selected.ipv4Port}" }
-                } else {
-                    prev.fixedUdpIntDraft
-                },
-                publicAddressDraft = if (rehydrate) settings.publicAddressOverride else prev.publicAddressDraft,
-                playitPublicAddressDraft = if (rehydrate) settings.playitPublicAddress else prev.playitPublicAddressDraft,
-                playitUdpRangeDraft = if (rehydrate) settings.playitAssignedUdpRange else prev.playitUdpRangeDraft,
-                hydratedForServerId = selected.id,
-            )
+            localState.update { prev ->
+                val rehydrate = prev.hydratedForServerId != selected.id
+                prev.copy(
+                    lanIpv4 = lanIp,
+                    activeNetwork = activeNet,
+                    joinEndpointHealth = joinHealth,
+                    playitBinaryInstalled = playitReady,
+                    playitSecretConfigured = secretConfigured,
+                    fixedUdpIpDraft = if (rehydrate) {
+                        settings.fixedUdpIpLiteral.ifBlank {
+                            if (activeNet.isWifiLanCapable) lanIp.orEmpty() else ""
+                        }
+                    } else {
+                        prev.fixedUdpIpDraft
+                    },
+                    fixedUdpExtDraft = if (rehydrate) {
+                        settings.fixedUdpExternalRange.ifBlank { "${selected.ipv4Port}-${selected.ipv4Port}" }
+                    } else {
+                        prev.fixedUdpExtDraft
+                    },
+                    fixedUdpIntDraft = if (rehydrate) {
+                        settings.fixedUdpInternalRange.ifBlank { "${selected.ipv4Port}-${selected.ipv4Port}" }
+                    } else {
+                        prev.fixedUdpIntDraft
+                    },
+                    publicAddressDraft = if (rehydrate) settings.publicAddressOverride else prev.publicAddressDraft,
+                    playitPublicAddressDraft = if (rehydrate) settings.playitPublicAddress else prev.playitPublicAddressDraft,
+                    playitUdpRangeDraft = if (rehydrate) settings.playitAssignedUdpRange else prev.playitUdpRangeDraft,
+                    hydratedForServerId = selected.id,
+                )
+            }
         }
     }
 
@@ -196,6 +200,9 @@ class NetworkViewModel(
         val state = uiState.value
         val server = state.selectedServer ?: return
         viewModelScope.launch {
+            if (mode != NetworkMode.PLAYIT && playitTunnelManager.status.value.running) {
+                playitTunnelManager.stop()
+            }
             serverRepository.updateServerInstance(server.id) {
                 it.copy(networkMode = mode)
             }
@@ -209,17 +216,24 @@ class NetworkViewModel(
             } else {
                 null
             }
-            withContext(Dispatchers.IO) {
-                val doc = ServerPropertiesStore.readFile(propsFile)
-                val updated = NetherNetConfigValidator.applyNetworkMode(
-                    document = doc,
-                    mode = mode,
-                    serverPort = server.ipv4Port,
-                    fixedUdpMapping = fixedMapping,
-                ).getOrThrow()
-                ServerPropertiesStore.writeAtomic(propsFile, updated)
+            val writeRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val doc = ServerPropertiesStore.readFile(propsFile)
+                    val updated = NetherNetConfigValidator.applyNetworkMode(
+                        document = doc,
+                        mode = mode,
+                        serverPort = server.ipv4Port,
+                        fixedUdpMapping = fixedMapping,
+                    ).getOrThrow()
+                    ServerPropertiesStore.writeAtomic(propsFile, updated)
+                }
             }
-            messages.trySend("Network mode set to ${modeLabel(mode)}")
+            writeRes.onSuccess {
+                messages.trySend("Network mode set to ${modeLabel(mode)}")
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                messages.trySend(err.message ?: "Failed to update server.properties for network mode")
+            }
         }
     }
 
@@ -231,19 +245,26 @@ class NetworkViewModel(
                 it.copy(fixedUdpMappingEnabled = enabled)
             }
             if (!enabled) {
-                withContext(Dispatchers.IO) {
-                    val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
-                    val doc = ServerPropertiesStore.readFile(propsFile)
-                    val updated = NetherNetConfigValidator.applyNetworkMode(
-                        document = doc,
-                        mode = server.networkMode,
-                        serverPort = server.ipv4Port,
-                        fixedUdpMapping = null,
-                    ).getOrThrow()
-                    ServerPropertiesStore.writeAtomic(propsFile, updated)
+                val writeRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                        val doc = ServerPropertiesStore.readFile(propsFile)
+                        val updated = NetherNetConfigValidator.applyNetworkMode(
+                            document = doc,
+                            mode = server.networkMode,
+                            serverPort = server.ipv4Port,
+                            fixedUdpMapping = null,
+                        ).getOrThrow()
+                        ServerPropertiesStore.writeAtomic(propsFile, updated)
+                    }
                 }
-                localState.value = localState.value.copy(fixedUdpValidationError = null)
-                messages.trySend("Cleared fixed server-udp-ports mapping")
+                writeRes.onSuccess {
+                    localState.update { it.copy(fixedUdpValidationError = null) }
+                    messages.trySend("Cleared fixed server-udp-ports mapping")
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    messages.trySend(err.message ?: "Failed to update server.properties")
+                }
             }
         }
     }
@@ -258,12 +279,14 @@ class NetworkViewModel(
         } else {
             null
         }
-        localState.value = localState.value.copy(
-            fixedUdpIpDraft = ipLiteral,
-            fixedUdpExtDraft = extRange,
-            fixedUdpIntDraft = intRange,
-            fixedUdpValidationError = validation,
-        )
+        localState.update {
+            it.copy(
+                fixedUdpIpDraft = ipLiteral,
+                fixedUdpExtDraft = extRange,
+                fixedUdpIntDraft = intRange,
+                fixedUdpValidationError = validation,
+            )
+        }
     }
 
     fun applyFixedUdpMapping() {
@@ -276,39 +299,46 @@ class NetworkViewModel(
         )
         when (val validation = NetherNetConfigValidator.validateServerUdpPorts(candidate)) {
             is UdpPortsValidationResult.Invalid -> {
-                localState.value = localState.value.copy(fixedUdpValidationError = validation.reason)
+                localState.update { it.copy(fixedUdpValidationError = validation.reason) }
             }
             is UdpPortsValidationResult.Valid -> {
                 val mapping = validation.mapping
                 viewModelScope.launch {
-                    serverRepository.updateServerSettings(server.id) {
-                        it.copy(
-                            fixedUdpMappingEnabled = true,
-                            fixedUdpIpLiteral = mapping.normalizedIpLiteral,
-                            fixedUdpExternalRange = mapping.externalRange.format(),
-                            fixedUdpInternalRange = mapping.internalRange.format(),
-                        )
+                    val writeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                            val doc = ServerPropertiesStore.readFile(propsFile)
+                            val updated = NetherNetConfigValidator.applyNetworkMode(
+                                document = doc,
+                                mode = NetworkMode.PORT_FORWARD,
+                                serverPort = server.ipv4Port,
+                                fixedUdpMapping = mapping,
+                            ).getOrThrow()
+                            ServerPropertiesStore.writeAtomic(propsFile, updated)
+                        }
                     }
-                    withContext(Dispatchers.IO) {
-                        val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
-                        val doc = ServerPropertiesStore.readFile(propsFile)
-                        val updated = NetherNetConfigValidator.applyNetworkMode(
-                            document = doc,
-                            mode = NetworkMode.PORT_FORWARD,
-                            serverPort = server.ipv4Port,
-                            fixedUdpMapping = mapping,
-                        ).getOrThrow()
-                        ServerPropertiesStore.writeAtomic(propsFile, updated)
+                    writeRes.onSuccess {
+                        serverRepository.updateServerSettings(server.id) {
+                            it.copy(
+                                fixedUdpMappingEnabled = true,
+                                fixedUdpIpLiteral = mapping.normalizedIpLiteral,
+                                fixedUdpExternalRange = mapping.externalRange.format(),
+                                fixedUdpInternalRange = mapping.internalRange.format(),
+                            )
+                        }
+                        localState.update { it.copy(fixedUdpValidationError = null) }
+                        messages.trySend("Applied server-udp-ports=${mapping.format()}")
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        messages.trySend(err.message ?: "Failed to save server-udp-ports")
                     }
-                    localState.value = localState.value.copy(fixedUdpValidationError = null)
-                    messages.trySend("Applied server-udp-ports=${mapping.format()}")
                 }
             }
         }
     }
 
     fun updatePublicAddressDraft(value: String) {
-        localState.value = localState.value.copy(publicAddressDraft = value)
+        localState.update { it.copy(publicAddressDraft = value) }
     }
 
     fun savePublicAddressOverride(overrideValue: String = localState.value.publicAddressDraft) {
@@ -318,7 +348,7 @@ class NetworkViewModel(
             serverRepository.updateServerSettings(server.id) {
                 it.copy(publicAddressOverride = clean)
             }
-            localState.value = localState.value.copy(publicAddressDraft = clean)
+            localState.update { it.copy(publicAddressDraft = clean) }
             messages.trySend(
                 if (clean.isEmpty()) "Cleared public address override" else "Saved public address for Copy Pill",
             )
@@ -333,7 +363,7 @@ class NetworkViewModel(
                 port = port,
                 acceptingClientsObserved = state.acceptingClientsObserved,
             )
-            localState.value = localState.value.copy(joinEndpointHealth = health)
+            localState.update { it.copy(joinEndpointHealth = health) }
         }
     }
 
@@ -342,30 +372,35 @@ class NetworkViewModel(
         val port = state.selectedServer?.ipv4Port ?: 19132
         if (state.isCheckingReachability) return
         viewModelScope.launch {
-            localState.value = localState.value.copy(isCheckingReachability = true)
+            localState.update { it.copy(isCheckingReachability = true) }
             val report = networkDiagnosticsManager.checkPublicIpAndReachability(
                 serverPort = port,
                 acceptingClientsObserved = state.acceptingClientsObserved,
             )
-            localState.value = localState.value.copy(
-                isCheckingReachability = false,
-                lanIpv4 = report.lanIp ?: localState.value.lanIpv4,
-                activeNetwork = report.activeNetwork,
-                joinEndpointHealth = report.localJoinHealth,
-                publicReachabilityReport = report,
-            )
+            localState.update {
+                it.copy(
+                    isCheckingReachability = false,
+                    lanIpv4 = report.lanIp ?: it.lanIpv4,
+                    activeNetwork = report.activeNetwork,
+                    joinEndpointHealth = report.localJoinHealth,
+                    publicReachabilityReport = report,
+                )
+            }
         }
     }
 
     fun downloadPlayitBinary() {
         if (localState.value.isDownloadingPlayit) return
         viewModelScope.launch {
-            localState.value = localState.value.copy(isDownloadingPlayit = true)
+            localState.update { it.copy(isDownloadingPlayit = true) }
             val result = runtimeProvisioner.ensureOptionalComponent(RuntimeArtifactId.PLAYIT_DAEMON_ARM64)
-            localState.value = localState.value.copy(
-                isDownloadingPlayit = false,
-                playitBinaryInstalled = withContext(Dispatchers.IO) { playitTunnelManager.playitBinary.isFile },
-            )
+            val installed = withContext(Dispatchers.IO) { playitTunnelManager.playitBinary.isFile }
+            localState.update {
+                it.copy(
+                    isDownloadingPlayit = false,
+                    playitBinaryInstalled = installed,
+                )
+            }
             result.onSuccess {
                 messages.trySend("playitd installed and SHA-256 verified")
             }.onFailure { err ->
@@ -375,7 +410,7 @@ class NetworkViewModel(
     }
 
     fun updatePlayitSecretDraft(secret: String) {
-        localState.value = localState.value.copy(playitSecretDraft = secret)
+        localState.update { it.copy(playitSecretDraft = secret) }
     }
 
     fun savePlayitSecret() {
@@ -387,12 +422,15 @@ class NetworkViewModel(
                 }
             }
             result.onSuccess {
-                localState.value = localState.value.copy(
-                    playitSecretConfigured = true,
-                    playitSecretDraft = "",
-                )
+                localState.update {
+                    it.copy(
+                        playitSecretConfigured = true,
+                        playitSecretDraft = "",
+                    )
+                }
                 messages.trySend("Playit secret written to playit.toml (0600)")
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 messages.trySend(err.message ?: "Invalid Playit secret")
             }
         }
@@ -403,7 +441,7 @@ class NetworkViewModel(
             withContext(Dispatchers.IO) {
                 playitTunnelManager.clearSecretFile()
             }
-            localState.value = localState.value.copy(playitSecretConfigured = false)
+            localState.update { it.copy(playitSecretConfigured = false) }
             messages.trySend("Removed playit.toml secret")
         }
     }
@@ -418,7 +456,7 @@ class NetworkViewModel(
     }
 
     fun updatePlayitPublicAddressDraft(address: String) {
-        localState.value = localState.value.copy(playitPublicAddressDraft = address)
+        localState.update { it.copy(playitPublicAddressDraft = address) }
     }
 
     fun savePlayitPublicAddress() {
@@ -428,16 +466,18 @@ class NetworkViewModel(
             serverRepository.updateServerSettings(server.id) {
                 it.copy(playitPublicAddress = clean)
             }
-            localState.value = localState.value.copy(playitPublicAddressDraft = clean)
+            localState.update { it.copy(playitPublicAddressDraft = clean) }
             messages.trySend("Saved Playit tunnel address")
         }
     }
 
     fun updatePlayitUdpRangeDraft(rangeText: String) {
-        localState.value = localState.value.copy(
-            playitUdpRangeDraft = rangeText,
-            playitDualValidationError = null,
-        )
+        localState.update {
+            it.copy(
+                playitUdpRangeDraft = rangeText,
+                playitDualValidationError = null,
+            )
+        }
     }
 
     fun applyDualTunnelUdpMapping() {
@@ -445,17 +485,17 @@ class NetworkViewModel(
         val server = state.selectedServer ?: return
         val lanIp = state.lanIpv4
         if (lanIp.isNullOrBlank()) {
-            localState.value = localState.value.copy(
-                playitDualValidationError = "Active local IPv4 required for dual-tunnel server-udp-ports",
-            )
+            localState.update {
+                it.copy(playitDualValidationError = "Active local IPv4 required for dual-tunnel server-udp-ports")
+            }
             return
         }
         val parsedRange = try {
             PortRange.parse(state.playitUdpRangeDraft)
         } catch (e: IllegalArgumentException) {
-            localState.value = localState.value.copy(
-                playitDualValidationError = e.message ?: "Invalid UDP port range",
-            )
+            localState.update {
+                it.copy(playitDualValidationError = e.message ?: "Invalid UDP port range")
+            }
             return
         }
 
@@ -468,27 +508,34 @@ class NetworkViewModel(
         )
         val mappingResult = playitTunnelManager.buildDualTunnelUdpMapping(config)
         mappingResult.onFailure { err ->
-            localState.value = localState.value.copy(
-                playitDualValidationError = err.message ?: "Invalid dual-tunnel configuration",
-            )
+            localState.update {
+                it.copy(playitDualValidationError = err.message ?: "Invalid dual-tunnel configuration")
+            }
         }.onSuccess { mapping ->
             viewModelScope.launch {
-                serverRepository.updateServerSettings(server.id) {
-                    it.copy(playitAssignedUdpRange = parsedRange.format())
+                val writeRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                        val doc = ServerPropertiesStore.readFile(propsFile)
+                        val updated = NetherNetConfigValidator.applyNetworkMode(
+                            document = doc,
+                            mode = NetworkMode.PLAYIT,
+                            serverPort = server.ipv4Port,
+                            fixedUdpMapping = mapping,
+                        ).getOrThrow()
+                        ServerPropertiesStore.writeAtomic(propsFile, updated)
+                    }
                 }
-                withContext(Dispatchers.IO) {
-                    val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
-                    val doc = ServerPropertiesStore.readFile(propsFile)
-                    val updated = NetherNetConfigValidator.applyNetworkMode(
-                        document = doc,
-                        mode = NetworkMode.PLAYIT,
-                        serverPort = server.ipv4Port,
-                        fixedUdpMapping = mapping,
-                    ).getOrThrow()
-                    ServerPropertiesStore.writeAtomic(propsFile, updated)
+                writeRes.onSuccess {
+                    serverRepository.updateServerSettings(server.id) {
+                        it.copy(playitAssignedUdpRange = parsedRange.format())
+                    }
+                    localState.update { it.copy(playitDualValidationError = null) }
+                    messages.trySend("Applied 2-tunnel UDP range ${parsedRange.format()} on $lanIp")
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    messages.trySend(err.message ?: "Failed to save dual-tunnel UDP mapping")
                 }
-                localState.value = localState.value.copy(playitDualValidationError = null)
-                messages.trySend("Applied 2-tunnel UDP range ${parsedRange.format()} on $lanIp")
             }
         }
     }
@@ -509,8 +556,11 @@ class NetworkViewModel(
                 return@launch
             }
             val mode = state.serverSettings.playitTunnelMode
+            val rangeSource = state.playitUdpRangeDraft.ifBlank {
+                state.serverSettings.playitAssignedUdpRange
+            }
             val assignedRange = if (mode == PlayitTunnelMode.DUAL_TUNNEL_TCP_AND_UDP_RANGE) {
-                runCatching { PortRange.parse(state.playitUdpRangeDraft) }.getOrNull()
+                runCatching { PortRange.parse(rangeSource) }.getOrNull()
             } else {
                 null
             }

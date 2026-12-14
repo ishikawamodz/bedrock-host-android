@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
 import kotlin.coroutines.cancellation.CancellationException
@@ -80,6 +82,9 @@ class ServerManager(
     private var observerJobs: List<Job> = emptyList()
 
     @Volatile
+    private var activeStartJob: Job? = null
+
+    @Volatile
     private var stopRequestedForCurrentRun: Boolean = false
 
     @Volatile
@@ -96,18 +101,20 @@ class ServerManager(
 
         val currentSnapshot = _runtimeState.value
         val sameServerAsPrior = currentSnapshot.activeServer?.id == instance.id
+        val isRecoveryDynaCacheDisabled = sameServerAsPrior && currentSnapshot.dynaCacheDisabledForRecovery
+        val effectivePresetOverride = if (sameServerAsPrior) {
+            currentSnapshot.presetOverride ?: options.presetOverride
+        } else {
+            options.presetOverride
+        }
         val effectiveOptions = BedrockLaunchOptions(
-            dynaCacheEnabled = if (sameServerAsPrior && currentSnapshot.dynaCacheDisabledForRecovery) {
+            dynaCacheEnabled = if (isRecoveryDynaCacheDisabled) {
                 false
             } else {
                 options.dynaCacheEnabled
             },
             dynarecPause = options.dynarecPause,
-            presetOverride = if (sameServerAsPrior) {
-                currentSnapshot.presetOverride ?: options.presetOverride
-            } else {
-                options.presetOverride
-            },
+            presetOverride = effectivePresetOverride,
         )
 
         if (adapter is BedrockVanillaAdapter) {
@@ -121,32 +128,34 @@ class ServerManager(
             activeServer = instance,
             activeServerDirectory = serverDirectoryPath,
             serverState = ServerState.Preparing("Initializing server engine"),
-            dynaCacheDisabledForRecovery = !effectiveOptions.dynaCacheEnabled,
-            presetOverride = effectiveOptions.presetOverride,
+            dynaCacheDisabledForRecovery = isRecoveryDynaCacheDisabled,
+            presetOverride = effectivePresetOverride,
             notificationsEnabled = currentSnapshot.notificationsEnabled,
         )
 
-        startSessionObservers(instance.id)
-        val result = adapter.start(ServerStartRequest(instance, serverDirectoryPath))
-        if (result.isFailure) {
-            stopSessionObservers()
-            val reason = result.exceptionOrNull()?.message ?: "Server failed to start"
-            _runtimeState.update {
-                it.copy(serverState = ServerState.Failed(reason = reason))
+        return@withLock try {
+            coroutineScope {
+                val startJob = coroutineContext[Job]
+                activeStartJob = startJob
+                try {
+                    startSessionObservers(instance.id)
+                    val result = adapter.start(ServerStartRequest(instance, serverDirectoryPath))
+                    if (result.isFailure) {
+                        stopSessionObservers()
+                        val reason = result.exceptionOrNull()?.message ?: "Server failed to start"
+                        _runtimeState.update {
+                            it.copy(serverState = ServerState.Failed(reason = reason))
+                        }
+                    }
+                    result
+                } finally {
+                    if (activeStartJob === startJob) {
+                        activeStartJob = null
+                    }
+                }
             }
-        }
-        return@withLock result
-    }
-
-    suspend fun stopServer(
-        gracefulTimeoutMs: Long = BedrockVanillaAdapter.DEFAULT_GRACEFUL_STOP_MS,
-    ): Result<Unit> = lifecycleMutex.withLock {
-        val activeId = _runtimeState.value.activeServer?.id
-        stopRequestedForCurrentRun = true
-        val result = adapter.stop(gracefulTimeoutMs)
-        stopSessionObservers()
-        if (result.isSuccess) {
-            watchdog.reset()
+        } catch (t: CancellationException) {
+            stopSessionObservers()
             _runtimeState.update {
                 it.copy(
                     serverState = ServerState.Stopped,
@@ -155,11 +164,39 @@ class ServerManager(
                     onlinePlayers = emptySet(),
                 )
             }
-            if (activeId != null) {
-                _events.tryEmit(ServerEvent.Stopped(activeId))
-            }
+            throw t
         }
-        return@withLock result
+    }
+
+    suspend fun stopServer(
+        gracefulTimeoutMs: Long = BedrockVanillaAdapter.DEFAULT_GRACEFUL_STOP_MS,
+    ): Result<Unit> {
+        stopRequestedForCurrentRun = true
+        activeStartJob?.cancel()
+        return lifecycleMutex.withLock {
+            val activeId = _runtimeState.value.activeServer?.id
+            stopRequestedForCurrentRun = true
+            val result = adapter.stop(gracefulTimeoutMs)
+            stopSessionObservers()
+            if (result.isSuccess) {
+                watchdog.reset()
+                _runtimeState.update {
+                    it.copy(
+                        serverState = ServerState.Stopped,
+                        signalingReady = false,
+                        acceptingClients = false,
+                        onlinePlayers = emptySet(),
+                        pendingRecovery = null,
+                        dynaCacheDisabledForRecovery = false,
+                        presetOverride = null,
+                    )
+                }
+                if (activeId != null) {
+                    _events.tryEmit(ServerEvent.Stopped(activeId))
+                }
+            }
+            result
+        }
     }
 
     suspend fun sendCommand(rawCommand: String): Result<Unit> {
@@ -213,6 +250,7 @@ class ServerManager(
     }
 
     fun shutdown() {
+        activeStartJob?.cancel()
         stopSessionObservers()
         supervisorScope.cancel()
     }
@@ -221,28 +259,58 @@ class ServerManager(
         stopSessionObservers()
         var signalingEmitted = false
         var sawActiveState = false
+        var startedEmitted = false
 
         val stateJob = supervisorScope.launch(start = CoroutineStart.UNDISPATCHED) {
             adapter.state.collect { engineState ->
-                _runtimeState.update { it.copy(serverState = engineState) }
                 when (engineState) {
                     is ServerState.Preparing,
                     ServerState.Starting,
                     ServerState.Stopping,
                     -> {
                         sawActiveState = true
+                        _runtimeState.update { it.copy(serverState = engineState) }
                     }
                     is ServerState.Running -> {
                         sawActiveState = true
-                        _events.tryEmit(ServerEvent.Started(serverId, engineState.pid))
+                        _runtimeState.update {
+                            it.copy(
+                                serverState = engineState,
+                                pendingRecovery = null,
+                                dynaCacheDisabledForRecovery = false,
+                                presetOverride = null,
+                            )
+                        }
+                        if (!startedEmitted) {
+                            startedEmitted = true
+                            _events.tryEmit(ServerEvent.Started(serverId, engineState.pid))
+                        }
                     }
                     is ServerState.Failed -> {
-                        sawActiveState = true
+                        if (!sawActiveState) {
+                            return@collect
+                        }
+                        _runtimeState.update { it.copy(serverState = engineState) }
                         handleAbnormalExit(serverId, engineState.exitCode ?: 1)
                     }
                     ServerState.Stopped -> {
-                        if (sawActiveState && !handledExitForRun && !stopRequestedForCurrentRun) {
+                        if (!sawActiveState) {
+                            return@collect
+                        }
+                        _runtimeState.update {
+                            it.copy(
+                                serverState = ServerState.Stopped,
+                                signalingReady = false,
+                                acceptingClients = false,
+                                onlinePlayers = emptySet(),
+                                pendingRecovery = null,
+                                dynaCacheDisabledForRecovery = false,
+                                presetOverride = null,
+                            )
+                        }
+                        if (!handledExitForRun && !stopRequestedForCurrentRun) {
                             handledExitForRun = true
+                            watchdog.onProcessExited(0, userRequestedStop = false)
                             _events.tryEmit(ServerEvent.Stopped(serverId))
                         }
                     }

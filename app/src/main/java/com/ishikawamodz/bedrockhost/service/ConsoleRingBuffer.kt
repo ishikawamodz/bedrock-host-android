@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 enum class ConsoleLineTag {
     GENERAL,
+    HOST,
     SERVER_STARTED,
     ACCEPTING_CLIENTS,
     SIGNALING_READY,
@@ -146,7 +147,6 @@ class ConsoleRingBuffer(
     fun reset() {
         synchronized(lock) {
             buffer.clear()
-            nextSequenceId = 1L
             _signals.value = ParsedLogSignals()
             _bufferVersion.value += 1L
         }
@@ -171,14 +171,15 @@ class ConsoleRingBuffer(
 
     private fun classifyLine(line: String, isErrorStream: Boolean): ConsoleLineTag {
         return when {
+            line.contains("[Scripting]", ignoreCase = false) -> ConsoleLineTag.SCRIPTING
             line.contains("Server started.", ignoreCase = true) -> ConsoleLineTag.SERVER_STARTED
             line.contains("Accepting clients", ignoreCase = true) -> ConsoleLineTag.ACCEPTING_CLIENTS
             line.contains("Signed in to signaling service successfully", ignoreCase = true) ->
                 ConsoleLineTag.SIGNALING_READY
             line.contains("Player connected:", ignoreCase = true) -> ConsoleLineTag.PLAYER_JOIN
             line.contains("Player disconnected:", ignoreCase = true) -> ConsoleLineTag.PLAYER_LEAVE
-            line.contains("[Scripting]", ignoreCase = false) -> ConsoleLineTag.SCRIPTING
             isErrorStream -> ConsoleLineTag.ERROR
+            line.startsWith("[Host]") -> ConsoleLineTag.HOST
             else -> ConsoleLineTag.GENERAL
         }
     }

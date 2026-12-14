@@ -1,6 +1,7 @@
 package com.ishikawamodz.bedrockhost.network
 
 import com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore
+import com.ishikawamodz.bedrockhost.core.model.DiagnosticsSanitizer
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -270,5 +271,44 @@ class NetherNetAndDiagnosticsTest {
         assertFalse(drift.hasDrifted)
         assertEquals("100.84.187.60", drift.activeNetwork.ipv4)
         assertEquals(ActiveNetworkTransport.CELLULAR, drift.activeNetwork.transport)
+    }
+
+    @Test
+    fun `DiagnosticsSanitizer enforces word boundaries on version prefixes without breaking version strings`() {
+        val sample = """
+            Server 203.0.113.42 failed
+            server: 192.168.1.5
+            dev 10.0.0.1
+            over 203.0.113.42
+            BDS version 1.26.70.3
+            BDS 1.26.70.3
+            v1.26.70.3
+        """.trimIndent()
+        val sanitized = DiagnosticsSanitizer.sanitize(sample)
+        assertFalse(sanitized.contains("203.0.113.42"))
+        assertFalse(sanitized.contains("192.168.1.5"))
+        assertFalse(sanitized.contains("10.0.0.1"))
+        assertTrue(sanitized.contains("BDS version 1.26.70.3"))
+        assertTrue(sanitized.contains("BDS 1.26.70.3"))
+        assertTrue(sanitized.contains("v1.26.70.3"))
+    }
+
+    @Test
+    fun `NetworkAddressClassifier labels VPN transport cleanly without Wi-Fi mislabeling`() {
+        val vpnPres = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("10.8.0.2", ActiveNetworkTransport.VPN),
+            port = 19132,
+        )
+        assertFalse(vpnPres.isWifiLanReady)
+        assertFalse(vpnPres.ipLabel.contains("Wi-Fi"))
+        assertEquals("Active Device IPv4 (VPN)", vpnPres.ipLabel)
+        assertTrue(vpnPres.advisoryNote?.contains("VPN") == true)
+
+        val vpnLanLike = NetworkAddressClassifier.describeActiveNetwork(
+            info = ActiveNetworkInfo("192.168.1.45", ActiveNetworkTransport.VPN),
+            port = 19132,
+        )
+        assertFalse(vpnLanLike.isWifiLanReady)
+        assertEquals("Active Device IPv4 (VPN)", vpnLanLike.ipLabel)
     }
 }

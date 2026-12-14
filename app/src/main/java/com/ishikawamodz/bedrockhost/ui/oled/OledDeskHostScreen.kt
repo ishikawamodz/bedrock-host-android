@@ -52,6 +52,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
 import com.ishikawamodz.bedrockhost.ui.components.formatClockTime
@@ -213,14 +216,18 @@ fun OledDeskHostContent(
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
     var shiftStep by remember { mutableIntStateOf(0) }
     var nowMinuteTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(60_000L)
-            shiftStep += 1
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             nowMinuteTick = System.currentTimeMillis()
+            while (true) {
+                delay(60_000L)
+                shiftStep += 1
+                nowMinuteTick = System.currentTimeMillis()
+            }
         }
     }
 

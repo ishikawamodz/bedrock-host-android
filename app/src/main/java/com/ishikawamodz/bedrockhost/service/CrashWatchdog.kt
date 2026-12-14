@@ -23,6 +23,7 @@ fun interface HistoricalExitReasonReader {
 
 class AndroidHistoricalExitReasonReader(
     private val context: Context,
+    private val nowEpochMs: () -> Long = { System.currentTimeMillis() },
 ) : HistoricalExitReasonReader {
     override fun readLatestExitHint(): ProcessExitHint? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -32,8 +33,10 @@ class AndroidHistoricalExitReasonReader(
         val reasons = runCatching {
             am.getHistoricalProcessExitReasons(context.packageName, 0, 5)
         }.getOrNull().orEmpty()
+        val cutoffMs = nowEpochMs() - 60_000L
         val relevant = reasons.firstOrNull {
-            it.reason != ApplicationExitInfo.REASON_EXIT_SELF &&
+            it.timestamp >= cutoffMs &&
+                it.reason != ApplicationExitInfo.REASON_EXIT_SELF &&
                 it.reason != ApplicationExitInfo.REASON_USER_REQUESTED
         } ?: return null
         return ProcessExitHint(

@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.ui.navigation
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,6 +23,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -294,7 +296,16 @@ fun HostShellContent(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = BedrockColors.SnackbarSurface,
+                    contentColor = BedrockColors.TextPrimary,
+                    actionColor = BedrockColors.CobaltAccent,
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -313,6 +324,7 @@ fun HostShellContent(
                                 color = BedrockColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                             Icon(
                                 imageVector = BedrockIcons.ChevronDown,
@@ -361,6 +373,7 @@ fun HostShellContent(
                             Text(
                                 text = tab.label,
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },
@@ -454,6 +467,13 @@ fun HostRootScreen(
 
     val hostState by hostViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val dashboardConsoleSnapshotsFlow = remember(appContainer.serverManager) {
+        appContainer.serverManager.consoleBuffer.observeSnapshots()
+    }
+
+    BackHandler(enabled = hostState.showRuntimeSetupFlow) {
+        hostViewModel.setRuntimeSetupVisible(false)
+    }
 
     LaunchedEffect(Unit) {
         appContainer.serverRepository.ensureDefaultServerIfEmpty()
@@ -478,7 +498,7 @@ fun HostRootScreen(
         oledContent = {
             val runtimeState by appContainer.serverManager.runtimeState.collectAsStateWithLifecycle()
             OledDeskHostScreen(
-                serverName = hostState.selectedServer?.name ?: "Bedrock Host",
+                serverName = runtimeState.activeServer?.name ?: hostState.selectedServer?.name ?: "Bedrock Host",
                 serverState = runtimeState.serverState,
                 sustainedPerformancePreferred = hostState.sustainedPerformancePreferred,
                 onToggleSustainedPerformance = hostViewModel::setSustainedPerformancePreferred,
@@ -495,6 +515,9 @@ fun HostRootScreen(
                         diagnostics = dashboardState.diagnostics,
                         selfCheckResult = dashboardState.selfCheckResult,
                         isSelfChecking = dashboardState.isSelfChecking,
+                        persistedSelfCheckSucceeded = dashboardState.persistedSelfCheckSucceeded,
+                        persistedSelfCheckDegradedNoSeccomp = dashboardState.persistedSelfCheckDegradedNoSeccomp,
+                        persistedSelfCheckOutput = dashboardState.persistedSelfCheckOutput,
                     ),
                     contentPadding = innerPadding,
                     onInstallAndVerify = dashboardViewModel::installRuntimeAndSelfCheck,
@@ -508,8 +531,10 @@ fun HostRootScreen(
                 when (hostState.currentTab) {
                     HostTab.DASHBOARD -> DashboardScreen(
                         viewModel = dashboardViewModel,
+                        consoleSnapshotsFlow = dashboardConsoleSnapshotsFlow,
                         contentPadding = innerPadding,
                         onShowRuntimeSetup = { hostViewModel.setRuntimeSetupVisible(true) },
+                        onNavigateToConsole = { hostViewModel.selectTab(HostTab.CONSOLE) },
                         onNavigateToVersions = { hostViewModel.selectTab(HostTab.VERSIONS) },
                         onNavigateToConfig = { hostViewModel.selectTab(HostTab.CONFIG) },
                         onNavigateToNetwork = { hostViewModel.selectTab(HostTab.NETWORK) },
@@ -614,7 +639,11 @@ private fun NetworkHubScreen(
                         count = NetworkSubTab.entries.size,
                     ),
                 ) {
-                    Text(tab.label)
+                    Text(
+                        text = tab.label,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }

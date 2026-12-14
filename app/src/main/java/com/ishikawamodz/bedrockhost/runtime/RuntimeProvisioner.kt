@@ -203,6 +203,7 @@ class RuntimeProvisioner(
                     spec = playitSpec,
                     targetDir = playitDir,
                     stepLabel = "Downloading Playit agent",
+                    updateInstallState = false,
                 )
                 try {
                     try {
@@ -283,6 +284,7 @@ class RuntimeProvisioner(
         spec: RuntimeAssetSpec,
         targetDir: File,
         stepLabel: String,
+        updateInstallState: Boolean = true,
     ): File {
         val url = ArtifactManifest.requireHttpsUrl(
             spec.downloadUrl ?: throw IllegalStateException("No download URL for ${spec.fileName}"),
@@ -311,16 +313,18 @@ class RuntimeProvisioner(
                 downloader.downloadToStream(
                     url = url,
                     onProgress = { read, total ->
-                        val denominator = total ?: spec.expectedSizeBytes
-                        val fraction = if (denominator != null && denominator > 0L) {
-                            (read.toFloat() / denominator.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            null
+                        if (updateInstallState) {
+                            val denominator = total ?: spec.expectedSizeBytes
+                            val fraction = if (denominator != null && denominator > 0L) {
+                                (read.toFloat() / denominator.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                null
+                            }
+                            _installState.value = RuntimeInstallState.Installing(
+                                step = stepLabel,
+                                progressFraction = fraction,
+                            )
                         }
-                        _installState.value = RuntimeInstallState.Installing(
-                            step = stepLabel,
-                            progressFraction = fraction,
-                        )
                     },
                     output = hashingOut,
                 )

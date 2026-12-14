@@ -7,6 +7,8 @@ import com.ishikawamodz.bedrockhost.data.ServerSettings
 import com.ishikawamodz.bedrockhost.network.ActiveNetworkInfo
 import com.ishikawamodz.bedrockhost.network.ActiveNetworkTransport
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DashboardFormattingTest {
@@ -65,6 +67,15 @@ class DashboardFormattingTest {
         )
         assertEquals("192.168.1.45:19132", wifiLan.activeAddress)
         assertEquals("LAN IPv4 Address", wifiLan.activeAddressSubtitle)
+        assertTrue(wifiLan.isCopyableAddress)
+
+        val offlineLan = DashboardUiState(
+            selectedServer = baseServer,
+            lanIpv4 = null,
+            activeNetwork = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
+        )
+        assertEquals("Not connected", offlineLan.activeAddress)
+        assertFalse(offlineLan.isCopyableAddress)
 
         val cellularLan = DashboardUiState(
             selectedServer = baseServer,
@@ -87,6 +98,21 @@ class DashboardFormattingTest {
         )
         assertEquals("play.example.com:19132", pfOverride.activeAddress)
         assertEquals("Public Address (Port Forward)", pfOverride.activeAddressSubtitle)
+
+        val pfExplicitPortOverride = pfWifi.copy(
+            serverSettings = ServerSettings(publicAddressOverride = "play.example.com:25555"),
+        )
+        assertEquals("play.example.com:25555", pfExplicitPortOverride.activeAddress)
+
+        val pfIpv6OverrideNoPort = pfWifi.copy(
+            serverSettings = ServerSettings(publicAddressOverride = "2001:db8::42"),
+        )
+        assertEquals("[2001:db8::42]:19132", pfIpv6OverrideNoPort.activeAddress)
+
+        val pfIpv6ExplicitPort = pfWifi.copy(
+            serverSettings = ServerSettings(publicAddressOverride = "[2001:db8::42]:25555"),
+        )
+        assertEquals("[2001:db8::42]:25555", pfIpv6ExplicitPort.activeAddress)
 
         val playitState = DashboardUiState(
             selectedServer = baseServer.copy(networkMode = NetworkMode.PLAYIT),

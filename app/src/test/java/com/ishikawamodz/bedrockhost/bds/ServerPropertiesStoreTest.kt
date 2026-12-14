@@ -93,4 +93,13 @@ class ServerPropertiesStoreTest {
         assertTrue(patchResult.isSuccess)
         assertEquals("19134", ServerPropertiesStore.readFile(propsFile)["server-port"])
     }
+
+    @Test
+    fun `parse treats whitespace-before-equals lines as CommentOrBlank instead of blank keys`() {
+        val raw = "   =foo\n=bar\nserver-name=Alpha\n"
+        val doc = ServerPropertiesStore.parse(raw)
+        val entryKeys = doc.lines.filterIsInstance<PropertyLine.Entry>().map { it.key }
+        assertEquals(listOf("server-name"), entryKeys)
+        assertEquals(raw, doc.serialize())
+    }
 }

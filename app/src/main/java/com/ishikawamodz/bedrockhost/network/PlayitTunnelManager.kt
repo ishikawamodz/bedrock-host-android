@@ -13,6 +13,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -36,6 +37,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 
 @kotlinx.serialization.Serializable
@@ -93,6 +96,8 @@ class PlayitTunnelManager(
         const val MODE_SECRET_0600 = 384 // 0600
         const val MODE_CERTS_0700 = 448 // 0700
         const val SOCKET_FILE_NAME = "playit.sock"
+        const val MAX_PROBE_OUTPUT_CHARS = 8_192
+        const val MAX_RECENT_LOGS = 100
 
         private val SECRET_LINE_REGEX = Regex("""(?m)^\s*secret\s*=\s*"([^"\r\n\\]+)"\s*$""")
 
@@ -115,6 +120,12 @@ class PlayitTunnelManager(
     private val _logs = MutableSharedFlow<String>(extraBufferCapacity = 128)
     val logs: SharedFlow<String> = _logs.asSharedFlow()
 
+    private val recentLogsLock = Any()
+    private val recentLogRing = ArrayDeque<Pair<Long, String>>(MAX_RECENT_LOGS)
+    private val logSeqGenerator = AtomicLong(1L)
+    private val _recentLogs = MutableStateFlow<List<Pair<Long, String>>>(emptyList())
+    val recentLogs: StateFlow<List<Pair<Long, String>>> = _recentLogs.asStateFlow()
+
     @Volatile
     private var activeNativeProcess: ManagedChildProcess? = null
 
@@ -122,7 +133,13 @@ class PlayitTunnelManager(
     private var activeProotHandle: RuntimeProcessHandle? = null
 
     @Volatile
-    private var activeOutputJob: kotlinx.coroutines.Job? = null
+    private var activeOutputJob: Job? = null
+
+    @Volatile
+    private var activeWatcherJob: Job? = null
+
+    @Volatile
+    private var stopRequested: Boolean = false
 
     val playitDir: File get() = File(filesDir, "runtime/playit")
     val playitBinary: File get() = File(playitDir, "playitd")
@@ -273,6 +290,7 @@ class PlayitTunnelManager(
             )
         }
         stopActiveProcessesLocked()
+        stopRequested = false
 
         return@withLock try {
             buildDualTunnelUdpMapping(config).getOrThrow()
@@ -288,6 +306,7 @@ class PlayitTunnelManager(
             }
 
             val nativeExitOutput = StringBuilder()
+            val capturingProbeOutput = AtomicBoolean(true)
             val nativeExitDeferred = CompletableDeferred<Int>()
             val nativeProcess = withContext(ioDispatcher) {
                 processExecutor.start(
@@ -298,14 +317,28 @@ class PlayitTunnelManager(
             }
             activeNativeProcess = nativeProcess
 
+            fun appendProbeLine(cleanLine: String) {
+                if (!capturingProbeOutput.get()) return
+                synchronized(nativeExitOutput) {
+                    if (capturingProbeOutput.get() && nativeExitOutput.length < MAX_PROBE_OUTPUT_CHARS) {
+                        val remaining = MAX_PROBE_OUTPUT_CHARS - nativeExitOutput.length
+                        if (cleanLine.length + 1 <= remaining) {
+                            nativeExitOutput.appendLine(cleanLine)
+                        } else if (remaining > 0) {
+                            nativeExitOutput.append(cleanLine.take(remaining))
+                        }
+                    }
+                }
+            }
+
             val outputPumpJob = supervisorScope.launch {
                 val stdoutJob = launch {
                     BufferedReader(InputStreamReader(nativeProcess.stdoutStream, StandardCharsets.UTF_8)).use { r ->
                         while (true) {
                             val line = r.readLine() ?: break
                             val cleanLine = redactSecret(line, config.secretKey)
-                            synchronized(nativeExitOutput) { nativeExitOutput.appendLine(cleanLine) }
-                            _logs.tryEmit(cleanLine)
+                            appendProbeLine(cleanLine)
+                            emitPlayitLog(cleanLine)
                         }
                     }
                 }
@@ -314,8 +347,8 @@ class PlayitTunnelManager(
                         while (true) {
                             val line = r.readLine() ?: break
                             val cleanLine = redactSecret(line, config.secretKey)
-                            synchronized(nativeExitOutput) { nativeExitOutput.appendLine(cleanLine) }
-                            _logs.tryEmit(cleanLine)
+                            appendProbeLine(cleanLine)
+                            emitPlayitLog(cleanLine)
                         }
                     }
                 }
@@ -336,6 +369,7 @@ class PlayitTunnelManager(
             }
 
             if (earlyExitCode == null) {
+                capturingProbeOutput.set(false)
                 // Native process stayed healthy past the startup probe window.
                 _status.value = PlayitStatus(
                     running = true,
@@ -343,9 +377,28 @@ class PlayitTunnelManager(
                     mode = config.mode,
                     lastError = null,
                 )
+                activeWatcherJob = supervisorScope.launch {
+                    val exitCode = runCatching { nativeExitDeferred.await() }.getOrElse { -1 }
+                    if (!stopRequested && activeNativeProcess === nativeProcess) {
+                        activeNativeProcess = null
+                        activeOutputJob = null
+                        val lastLine = _recentLogs.value.lastOrNull()?.second
+                        val msg = redactSecret(
+                            buildUnexpectedExitMessage(exitCode, lastLine),
+                            config.secretKey,
+                        )
+                        _status.value = PlayitStatus(
+                            running = false,
+                            backend = null,
+                            mode = config.mode,
+                            lastError = msg,
+                        )
+                    }
+                }
                 return@withLock Result.success(PlayitLaunchBackend.NATIVE)
             }
 
+            capturingProbeOutput.set(false)
             // Native exited quickly: inspect whether it was DNS failure or a non-DNS error.
             outputPumpJob.join()
             activeNativeProcess = null
@@ -378,7 +431,7 @@ class PlayitTunnelManager(
             activeProotHandle = prootHandle
             activeOutputJob = supervisorScope.launch {
                 prootHandle.outputLines.collect { line ->
-                    _logs.tryEmit(redactSecret(line, config.secretKey))
+                    emitPlayitLog(redactSecret(line, config.secretKey))
                 }
             }
 
@@ -388,6 +441,25 @@ class PlayitTunnelManager(
                 mode = config.mode,
                 lastError = null,
             )
+            activeWatcherJob = supervisorScope.launch {
+                val exitCode = runCatching { prootHandle.exitCode.await() }.getOrElse { -1 }
+                if (!stopRequested && activeProotHandle === prootHandle) {
+                    activeProotHandle = null
+                    activeOutputJob?.cancel()
+                    activeOutputJob = null
+                    val lastLine = _recentLogs.value.lastOrNull()?.second
+                    val msg = redactSecret(
+                        buildUnexpectedExitMessage(exitCode, lastLine),
+                        config.secretKey,
+                    )
+                    _status.value = PlayitStatus(
+                        running = false,
+                        backend = null,
+                        mode = config.mode,
+                        lastError = msg,
+                    )
+                }
+            }
             Result.success(PlayitLaunchBackend.PROOT_FALLBACK)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -408,11 +480,24 @@ class PlayitTunnelManager(
         _status.value = PlayitStatus(running = false)
     }
 
+    fun stopInBackground() {
+        supervisorScope.launch {
+            stop()
+        }
+    }
+
     fun shutdown() {
+        stopRequested = true
+        activeWatcherJob?.cancel()
+        activeOutputJob?.cancel()
         supervisorScope.cancel()
     }
 
     private fun stopActiveProcessesLocked() {
+        stopRequested = true
+        activeWatcherJob?.cancel()
+        activeWatcherJob = null
+
         activeOutputJob?.cancel()
         activeOutputJob = null
 
@@ -431,6 +516,22 @@ class PlayitTunnelManager(
         if (socketFile.exists()) {
             socketFile.delete()
         }
+    }
+
+    private fun emitPlayitLog(cleanLine: String) {
+        synchronized(recentLogsLock) {
+            if (recentLogRing.size >= MAX_RECENT_LOGS) {
+                recentLogRing.removeFirst()
+            }
+            recentLogRing.addLast(logSeqGenerator.getAndIncrement() to cleanLine)
+            _recentLogs.value = recentLogRing.toList()
+        }
+        _logs.tryEmit(cleanLine)
+    }
+
+    private fun buildUnexpectedExitMessage(exitCode: Int, lastLine: String?): String {
+        val suffix = lastLine?.trim()?.takeIf { it.isNotEmpty() }?.let { ": $it" } ?: ""
+        return "playitd exited unexpectedly (code $exitCode)$suffix"
     }
 
     internal fun redactSecret(text: String, secretKey: String): String {

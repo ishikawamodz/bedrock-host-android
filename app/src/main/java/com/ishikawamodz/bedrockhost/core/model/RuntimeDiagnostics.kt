@@ -85,7 +85,7 @@ object DiagnosticsSanitizer {
         pattern = """(--secret(?:\s+|=))(\S+)""",
     )
     private val VERSION_PREFIX_REGEX = Regex(
-        pattern = """(?i)(?:version|ver|proot|box64|bds|talloc|bedrock-server|release|v)[\s:=/-]*$""",
+        pattern = """(?i)\b(?:version|ver|proot|box64|bds|talloc|bedrock-server|release|v)[\s:=/-]*$""",
     )
     private val IPV4_REGEX = Regex("""\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b""")
     private val IPV6_BRACKET_REGEX = Regex("""\[([0-9A-Fa-f:]{3,39}(?:%[A-Za-z0-9_.-]+)?)\]""")

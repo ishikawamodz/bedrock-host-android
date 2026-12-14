@@ -1,6 +1,5 @@
 package com.ishikawamodz.bedrockhost.ui.dashboard
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,16 +12,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
@@ -43,6 +46,9 @@ data class RuntimeSetupUiState(
     val diagnostics: RuntimeDiagnostics?,
     val selfCheckResult: SelfCheckResult?,
     val isSelfChecking: Boolean,
+    val persistedSelfCheckSucceeded: Boolean? = null,
+    val persistedSelfCheckDegradedNoSeccomp: Boolean = false,
+    val persistedSelfCheckOutput: String? = null,
 )
 
 @Composable
@@ -73,7 +79,22 @@ fun RuntimeSetupContent(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isInstalling = state.installState is RuntimeInstallState.Installing || state.isSelfChecking
+    val installingState = state.installState as? RuntimeInstallState.Installing
+    val isBusy = installingState != null || state.isSelfChecking
+
+    val effectiveSelfCheckSucceeded: Boolean? = state.selfCheckResult?.succeeded
+        ?: if (state.isRuntimeReady) state.persistedSelfCheckSucceeded else null
+    val effectiveDegradedNoSeccomp: Boolean = if (state.selfCheckResult != null) {
+        state.selfCheckResult.isDegradedNoSeccomp
+    } else {
+        state.isRuntimeReady && state.persistedSelfCheckDegradedNoSeccomp
+    }
+    val effectiveSelfCheckOutput: String? = state.selfCheckResult?.let { check ->
+        listOf(check.stdout.trim(), check.stderr.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .ifEmpty { "(no output)" }
+    } ?: if (state.isRuntimeReady) state.persistedSelfCheckOutput?.trim()?.takeIf { it.isNotEmpty() } else null
 
     LazyColumn(
         modifier = modifier
@@ -95,24 +116,28 @@ fun RuntimeSetupContent(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "First-Run Runtime Setup",
+                        text = "Runtime Setup",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     val badgeText = when {
+                        state.installState is RuntimeInstallState.Error && !state.isRuntimeReady -> "Failed"
                         state.isRuntimeReady -> "Ready"
-                        state.installState is RuntimeInstallState.Error -> "Failed"
                         else -> "Required"
                     }
                     val badgeContainer = when {
-                        state.isRuntimeReady -> BedrockColors.GraphiteElevated
-                        state.installState is RuntimeInstallState.Error -> BedrockColors.StatusErrorContainer
+                        state.installState is RuntimeInstallState.Error && !state.isRuntimeReady ->
+                            BedrockColors.StatusErrorContainer
+                        state.isRuntimeReady -> BedrockColors.OnlineContainer
                         else -> BedrockColors.CobaltMuted
                     }
                     val badgeBorder = when {
+                        state.installState is RuntimeInstallState.Error && !state.isRuntimeReady ->
+                            BedrockColors.StatusError
                         state.isRuntimeReady -> BedrockColors.StatusOnline
-                        state.installState is RuntimeInstallState.Error -> BedrockColors.StatusError
                         else -> BedrockColors.CobaltAccent
                     }
                     val badgeTextColor = when {
@@ -142,6 +167,8 @@ fun RuntimeSetupContent(
                     text = "Pinned Runtime Components (${ArtifactManifest.RELEASE_TAG})",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 ArtifactRow(
                     name = "Bionic PRoot + Loader",
@@ -153,52 +180,71 @@ fun RuntimeSetupContent(
                     } else {
                         "Missing APK jniLibs"
                     },
-                )
-                ArtifactRow(
-                    name = ArtifactManifest.UBUNTU_ROOTFS_ARM64.fileName,
-                    detail = "~${formatBytes(ArtifactManifest.UBUNTU_ROOTFS_ARM64.expectedSizeBytes ?: 0L)} • Box64 ${ArtifactManifest.BOX64_VERSION}",
-                    status = if (state.isRuntimeReady) "Verified" else "Pending",
-                )
-                ArtifactRow(
-                    name = "One-Shot Box64 Self-Check",
-                    detail = "Probes seccomp & /usr/local/bin/box64 --version",
-                    status = when {
-                        state.isSelfChecking -> "Running…"
-                        state.selfCheckResult?.succeeded == true ->
-                            if (state.selfCheckResult.isDegradedNoSeccomp) "OK (No Seccomp)" else "Passed"
-                        state.selfCheckResult != null -> "Exit ${state.selfCheckResult.exitCode}"
-                        else -> "Not run"
+                    statusColor = if (state.diagnostics?.prootPresent == true &&
+                        state.diagnostics.prootLoaderPresent
+                    ) {
+                        BedrockColors.StatusOnline
+                    } else {
+                        BedrockColors.StatusError
                     },
                 )
-            }
-        }
-
-        if (state.installState is RuntimeInstallState.Installing) {
-            item(key = "setup-progress") {
-                SectionCard(
-                    containerColor = BedrockColors.GraphiteElevated,
-                    borderColor = BedrockColors.CobaltAccent,
-                ) {
-                    Text(
-                        text = state.installState.step,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = BedrockColors.TextPrimary,
-                    )
-                    val progress = state.installState.progressFraction
+                val rootfsActiveDetail = if (installingState != null) {
+                    installingState.step
+                } else {
+                    "~${formatBytes(ArtifactManifest.UBUNTU_ROOTFS_ARM64.expectedSizeBytes ?: 0L)} • Box64 ${ArtifactManifest.BOX64_VERSION}"
+                }
+                val rootfsStatus = when {
+                    installingState != null -> installingState.progressFraction?.let { "${(it * 100f).toInt()}%" } ?: "Working…"
+                    state.isRuntimeReady -> "Verified"
+                    else -> "Pending"
+                }
+                ArtifactRow(
+                    name = ArtifactManifest.UBUNTU_ROOTFS_ARM64.fileName,
+                    detail = rootfsActiveDetail,
+                    status = rootfsStatus,
+                    statusColor = when {
+                        installingState != null -> BedrockColors.CobaltAccent
+                        state.isRuntimeReady -> BedrockColors.StatusOnline
+                        else -> BedrockColors.TextSecondary
+                    },
+                )
+                if (installingState != null) {
+                    val progress = installingState.progressFraction
                     if (progress != null) {
                         LinearProgressIndicator(
                             progress = { progress },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Text(
-                            text = "${(progress * 100f).toInt()}%",
-                            style = BedrockNumericStyles.labelNumeric,
-                            color = BedrockColors.TextSecondary,
-                        )
                     } else {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
+                val selfCheckDetail = if (state.isSelfChecking) {
+                    "Executing one-shot PRoot + Box64 probe…"
+                } else {
+                    "Probes seccomp & /usr/local/bin/box64 --version"
+                }
+                val selfCheckStatus = when {
+                    state.isSelfChecking -> "Running…"
+                    effectiveSelfCheckSucceeded == true ->
+                        if (effectiveDegradedNoSeccomp) "OK (No Seccomp)" else "Passed"
+                    state.selfCheckResult != null -> "Exit ${state.selfCheckResult.exitCode}"
+                    effectiveSelfCheckSucceeded == false -> "Failed"
+                    else -> "Not run"
+                }
+                val selfCheckColor = when {
+                    state.isSelfChecking -> BedrockColors.CobaltAccent
+                    effectiveSelfCheckSucceeded == true && effectiveDegradedNoSeccomp -> BedrockColors.StatusWarning
+                    effectiveSelfCheckSucceeded == true -> BedrockColors.StatusOnline
+                    effectiveSelfCheckSucceeded == false -> BedrockColors.StatusError
+                    else -> BedrockColors.TextSecondary
+                }
+                ArtifactRow(
+                    name = "One-Shot Box64 Self-Check",
+                    detail = selfCheckDetail,
+                    status = selfCheckStatus,
+                    statusColor = selfCheckColor,
+                )
             }
         }
 
@@ -213,74 +259,110 @@ fun RuntimeSetupContent(
             }
         }
 
-        state.selfCheckResult?.let { check ->
+        if (!effectiveSelfCheckOutput.isNullOrBlank()) {
             item(key = "setup-selfcheck-output") {
                 SectionCard {
+                    val title = when {
+                        state.selfCheckResult != null -> "Self-Check Result (exit ${state.selfCheckResult.exitCode})"
+                        effectiveSelfCheckSucceeded == true -> "Verified Self-Check Output"
+                        else -> "Last Self-Check Output"
+                    }
                     Text(
-                        text = "Self-Check Result (exit ${check.exitCode})",
+                        text = title,
                         style = MaterialTheme.typography.titleMedium,
-                        color = if (check.succeeded) BedrockColors.StatusOnline else BedrockColors.StatusError,
+                        color = if (effectiveSelfCheckSucceeded == true) {
+                            BedrockColors.StatusOnline
+                        } else {
+                            BedrockColors.StatusError
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    val combined = listOf(check.stdout.trim(), check.stderr.trim())
-                        .filter { it.isNotEmpty() }
-                        .joinToString("\n")
-                        .ifEmpty { "(no output)" }
-                    Text(
-                        text = combined,
-                        style = BedrockNumericStyles.labelNumeric,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        color = BedrockColors.TerminalWell,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = effectiveSelfCheckOutput,
+                            style = BedrockNumericStyles.labelNumeric,
+                            color = BedrockColors.TextPrimary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
                 }
             }
         }
 
         item(key = "setup-actions") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onInstallAndVerify,
-                    enabled = !isInstalling,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = if (state.isRuntimeReady) {
-                            "Re-Verify Runtime & Self-Check"
-                        } else {
-                            "Download Rootfs & Verify"
-                        },
-                    )
-                }
-
                 if (state.isRuntimeReady) {
-                    OutlinedButton(
-                        onClick = onRunSelfCheckOnly,
-                        enabled = !isInstalling,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Run One-Shot Self-Check")
-                    }
-
-                    OutlinedButton(
+                    Button(
                         onClick = onDone,
-                        enabled = !isInstalling,
-                        border = BorderStroke(1.dp, BedrockColors.StatusOnline),
+                        enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(
                             imageVector = BedrockIcons.Check,
                             contentDescription = "Done",
-                            tint = BedrockColors.StatusOnline,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Return to Dashboard", color = BedrockColors.TextPrimary)
+                        Text(
+                            text = "Return to Dashboard",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onInstallAndVerify,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "Re-verify",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onRunSelfCheckOnly,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "Self-Check",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 } else {
-                    OutlinedButton(
-                        onClick = onDone,
-                        enabled = !isInstalling,
+                    Button(
+                        onClick = onInstallAndVerify,
+                        enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Back to Dashboard")
+                        Text(
+                            text = "Download & Setup Runtime",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    TextButton(
+                        onClick = onDone,
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Back to Dashboard",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -293,6 +375,7 @@ private fun ArtifactRow(
     name: String,
     detail: String,
     status: String,
+    statusColor: androidx.compose.ui.graphics.Color = BedrockColors.CobaltAccent,
 ) {
     Row(
         modifier = Modifier
@@ -306,6 +389,8 @@ private fun ArtifactRow(
                 text = name,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = detail,
@@ -317,7 +402,7 @@ private fun ArtifactRow(
         Text(
             text = status,
             style = BedrockNumericStyles.labelNumeric,
-            color = BedrockColors.CobaltAccent,
+            color = statusColor,
             maxLines = 1,
             softWrap = false,
         )

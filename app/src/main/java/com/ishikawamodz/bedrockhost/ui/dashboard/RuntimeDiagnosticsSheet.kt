@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
@@ -93,13 +94,16 @@ fun RuntimeDiagnosticsContent(
                 text = "Runtime Diagnostics",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             val ready = diag?.isHostReady == true
             StatusPill(
                 text = if (ready) "Host Ready" else "Incomplete",
-                containerColor = if (ready) BedrockColors.GraphiteElevated else BedrockColors.StatusErrorContainer,
+                containerColor = if (ready) BedrockColors.OnlineContainer else BedrockColors.StatusErrorContainer,
                 borderColor = if (ready) BedrockColors.StatusOnline else BedrockColors.StatusError,
+                textColor = if (ready) BedrockColors.StatusOnline else BedrockColors.TextPrimary,
             )
         }
 
@@ -110,7 +114,7 @@ fun RuntimeDiagnosticsContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            SectionCard {
+            SectionCard(containerColor = BedrockColors.GraphiteElevated) {
                 DiagRow("Device ABI", diag.deviceAbi)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
@@ -123,8 +127,8 @@ fun RuntimeDiagnosticsContent(
                 )
                 diag.nonStandardPageSizeNote?.let { note ->
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = BedrockColors.GraphiteElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        color = BedrockColors.WarningContainer,
                         border = BorderStroke(1.dp, BedrockColors.StatusWarning),
                     ) {
                         Text(
@@ -144,7 +148,7 @@ fun RuntimeDiagnosticsContent(
                 DiagRow(
                     label = "Seccomp State",
                     value = when {
-                        diag.isDegradedNoSeccomp -> "DEGRADED (PROOT_NO_SECCOMP=1)"
+                        diag.isDegradedNoSeccomp -> "Fallback (No Seccomp)"
                         diag.seccompEnabled -> "Enabled (Default)"
                         else -> "Disabled"
                     },
@@ -152,12 +156,12 @@ fun RuntimeDiagnosticsContent(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
                     label = "Ubuntu Rootfs",
-                    value = if (diag.rootfsInstalled) "Installed & SHA-256 Verified" else "Not Installed",
+                    value = if (diag.rootfsInstalled) "Installed & Verified" else "Not Installed",
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
                     label = "Box64 Version / Preset",
-                    value = "${diag.box64Version ?: "v0.4.4 (unprobed)"} • ${state.activePreset.displayName}",
+                    value = formatBox64Summary(diag.box64Version, state.activePreset.displayName),
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
@@ -167,22 +171,31 @@ fun RuntimeDiagnosticsContent(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
                     label = "Playit Daemon",
-                    value = if (diag.playitInstalled) "Installed (0700)" else "Not downloaded (on-demand)",
+                    value = if (diag.playitInstalled) "Installed (0700)" else "On-demand",
                 )
             }
 
             if (!diag.selfCheckOutput.isNullOrBlank()) {
-                SectionCard {
+                SectionCard(containerColor = BedrockColors.GraphiteElevated) {
                     Text(
                         text = "Last Self-Check Output",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = diag.selfCheckOutput,
-                        style = BedrockNumericStyles.labelNumeric,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    Surface(
+                        color = BedrockColors.TerminalWell,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = diag.selfCheckOutput,
+                            style = BedrockNumericStyles.labelNumeric,
+                            color = BedrockColors.TextPrimary,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
                 }
             }
         }
@@ -228,12 +241,12 @@ fun RuntimeDiagnosticsContent(
             ) {
                 Icon(
                     imageVector = BedrockIcons.Copy,
-                    contentDescription = "Copy Diagnostics",
+                    contentDescription = "Copy Report",
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Copy Diagnostics",
+                    text = "Copy Report",
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -258,6 +271,8 @@ private fun DiagRow(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
@@ -266,6 +281,25 @@ private fun DiagRow(
             color = MaterialTheme.colorScheme.onSurface,
         )
     }
+}
+
+internal fun formatBox64Summary(
+    rawVersion: String?,
+    presetDisplayName: String,
+): String {
+    val clean = rawVersion?.trim().orEmpty()
+    if (clean.isEmpty()) {
+        return "v0.4.4 (unprobed) • $presetDisplayName"
+    }
+    val versionMatch = Regex("""v?\d+(?:\.\d+)+""").find(clean)?.value
+        ?.let { if (it.startsWith('v', ignoreCase = true)) it else "v$it" }
+    val hasDynarec = clean.contains("Dynarec", ignoreCase = true)
+    val summary = when {
+        versionMatch != null && hasDynarec -> "$versionMatch (Dynarec)"
+        versionMatch != null -> versionMatch
+        else -> clean.lineSequence().first().take(28)
+    }
+    return "$summary • $presetDisplayName"
 }
 
 private fun yesNo(flag: Boolean): String = if (flag) "OK" else "Missing"

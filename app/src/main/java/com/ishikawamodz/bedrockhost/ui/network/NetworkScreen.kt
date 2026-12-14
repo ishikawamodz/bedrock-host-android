@@ -12,9 +12,7 @@ import androidx.compose.foundation.layout.fitInside
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.ui.layout.WindowInsetsRulers
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -34,15 +32,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.WindowInsetsRulers
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
@@ -60,10 +59,8 @@ fun NetworkScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val playitLogs by viewModel.playitRecentLogsFlow.collectAsStateWithLifecycle()
     val serverId = state.selectedServer?.id
-
-    val logLines = remember { mutableStateListOf<Pair<Long, String>>() }
-    var nextLogSeq by remember { mutableLongStateOf(1L) }
 
     LaunchedEffect(Unit) {
         viewModel.messageEvents.collect { msg ->
@@ -75,18 +72,13 @@ fun NetworkScreen(
         viewModel.refreshForSelectedServer()
     }
 
-    LaunchedEffect(viewModel) {
-        viewModel.playitLogsFlow.collect { line ->
-            if (logLines.size >= 80) {
-                logLines.removeAt(0)
-            }
-            logLines.add(nextLogSeq++ to line)
-        }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshForSelectedServer()
     }
 
     NetworkScreenContent(
         state = state,
-        playitLogs = logLines,
+        playitLogs = playitLogs,
         onSelectMode = viewModel::selectNetworkMode,
         onSetFixedUdpEnabled = viewModel::setFixedUdpMappingEnabled,
         onUpdateFixedUdpDraft = viewModel::updateFixedUdpDraft,
@@ -670,29 +662,36 @@ fun NetworkScreenContent(
                 }
 
                 if (playitLogs.isNotEmpty()) {
-                    item(key = "playit-logs-header") {
-                        Text(
-                            text = "Playit Agent Logs (Redacted)",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    items(
-                        items = playitLogs,
-                        key = { "playit-log-${it.first}" },
-                    ) { (_, line) ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = BedrockColors.GraphiteBase,
-                            border = BorderStroke(1.dp, BedrockColors.GraphiteBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                    item(key = "playit-logs-well") {
+                        SectionCard {
                             Text(
-                                text = line,
-                                style = BedrockNumericStyles.labelNumeric,
-                                color = BedrockColors.TextPrimary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                text = "Playit Agent Logs (Redacted)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = BedrockColors.TerminalWell,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    playitLogs.forEach { (_, line) ->
+                                        Text(
+                                            text = line,
+                                            style = BedrockNumericStyles.labelNumeric.copy(
+                                                fontSize = 12.sp,
+                                                lineHeight = 16.sp,
+                                            ),
+                                            color = BedrockColors.TextPrimary,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

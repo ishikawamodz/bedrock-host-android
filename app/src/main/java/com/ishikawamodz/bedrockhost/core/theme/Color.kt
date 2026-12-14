@@ -15,4 +15,9 @@ object BedrockColors {
     val StatusWarning = Color(0xFFF5B74B)
     val StatusError = Color(0xFFEF6461)
     val StatusErrorContainer = Color(0xFF4A1B1D)
+    val TerminalWell = Color(0xFF090B10)
+    val WarningContainer = Color(0xFF241C12)
+    val OnlineContainer = Color(0xFF10241C)
+    val SnackbarSurface = Color(0xFF1E2436)
+    val ScriptingBlue = Color(0xFF6BB8FF)
 }

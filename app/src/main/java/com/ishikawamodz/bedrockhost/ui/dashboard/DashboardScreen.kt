@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,30 +13,42 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
+import com.ishikawamodz.bedrockhost.service.ConsoleLine
+import com.ishikawamodz.bedrockhost.service.ConsoleLineTag
 import com.ishikawamodz.bedrockhost.service.KillCause
 import com.ishikawamodz.bedrockhost.service.WatchdogDecision
 import com.ishikawamodz.bedrockhost.ui.components.ActionBanner
@@ -46,13 +59,18 @@ import com.ishikawamodz.bedrockhost.ui.components.SectionCard
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
 import com.ishikawamodz.bedrockhost.ui.components.SystemSettingsHelper
 import com.ishikawamodz.bedrockhost.ui.components.copyToClipboard
-import com.ishikawamodz.bedrockhost.ui.components.formatClockTime
+import com.ishikawamodz.bedrockhost.ui.components.formatUptimeCompact
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 @Composable
 fun DashboardScreen(
     viewModel: DashboardViewModel,
+    consoleSnapshotsFlow: Flow<List<ConsoleLine>>,
     contentPadding: PaddingValues,
     onShowRuntimeSetup: () -> Unit,
+    onNavigateToConsole: () -> Unit,
     onNavigateToVersions: () -> Unit,
     onNavigateToConfig: () -> Unit,
     onNavigateToNetwork: () -> Unit,
@@ -88,6 +106,7 @@ fun DashboardScreen(
 
     DashboardContent(
         state = state,
+        consoleSnapshotsFlow = consoleSnapshotsFlow,
         contentPadding = contentPadding,
         onStartClick = {
             viewModel.startSelectedServer(
@@ -99,10 +118,13 @@ fun DashboardScreen(
         onStopClick = { viewModel.stopActiveServer(context) },
         onRestartClick = { viewModel.restartSelectedServer(context) },
         onCopyAddressClick = {
-            if (copyToClipboard(context, "Bedrock Server Address", state.activeAddress)) {
+            if (state.isCopyableAddress &&
+                copyToClipboard(context, "Bedrock Server Address", state.activeAddress)
+            ) {
                 onShowMessage("Copied ${state.activeAddress}")
             }
         },
+        onNavigateToConsole = onNavigateToConsole,
         onShowRuntimeSetup = onShowRuntimeSetup,
         onNavigateToVersions = onNavigateToVersions,
         onOpenNotificationSettings = {
@@ -148,22 +170,24 @@ fun DashboardContent(
     onDismissRecovery: () -> Unit,
     telemetryCard: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    consoleSnapshotsFlow: Flow<List<ConsoleLine>> = emptyFlow(),
+    onNavigateToConsole: () -> Unit = {},
 ) {
     val selected = state.selectedServer
     val activeRunning = state.activeSelectedServerIsRunningOrStarting
 
     val heroBorderColor = when (state.statusKind) {
-        DashboardStatusKind.ONLINE -> BedrockColors.StatusOnline.copy(alpha = 0.45f)
+        DashboardStatusKind.ONLINE -> BedrockColors.StatusOnline.copy(alpha = 0.50f)
         DashboardStatusKind.PREPARING,
         DashboardStatusKind.STARTING,
         -> BedrockColors.CobaltAccent.copy(alpha = 0.65f)
         DashboardStatusKind.FAILED,
         DashboardStatusKind.CRASH_HALTED,
-        -> BedrockColors.StatusError.copy(alpha = 0.55f)
+        -> BedrockColors.StatusError.copy(alpha = 0.60f)
         DashboardStatusKind.DEGRADED_NO_SECCOMP,
         DashboardStatusKind.STOPPING,
-        -> BedrockColors.StatusWarning.copy(alpha = 0.5f)
-        DashboardStatusKind.STOPPED -> BedrockColors.CobaltAccent.copy(alpha = 0.35f)
+        -> BedrockColors.StatusWarning.copy(alpha = 0.55f)
+        DashboardStatusKind.STOPPED -> BedrockColors.CobaltAccent.copy(alpha = 0.30f)
     }
 
     LazyColumn(
@@ -217,7 +241,7 @@ fun DashboardContent(
                 ActionBanner(
                     title = "Wi-Fi IPv4 Changed",
                     message = "LAN IPv4 drifted from ${drift.previousLanIp} to ${drift.currentLanIp}. Update your router port forward target to keep Port Forward reachable.",
-                    containerColor = BedrockColors.GraphiteElevated,
+                    containerColor = BedrockColors.WarningContainer,
                     borderColor = BedrockColors.StatusWarning,
                     primaryActionLabel = "Update Baseline",
                     onPrimaryAction = onAcknowledgeLanDrift,
@@ -242,7 +266,7 @@ fun DashboardContent(
                     is WatchdogDecision.RecoverSigsegv -> ActionBanner(
                         title = "SIGSEGV (Exit 139) Detected",
                         message = "Box64 DynaCache was wiped and SAFE preset is armed for one recovery launch.",
-                        containerColor = BedrockColors.GraphiteElevated,
+                        containerColor = BedrockColors.WarningContainer,
                         borderColor = BedrockColors.StatusWarning,
                         primaryActionLabel = "Retry in SAFE Mode",
                         onPrimaryAction = onRetrySigsegvSafe,
@@ -268,7 +292,7 @@ fun DashboardContent(
                     is WatchdogDecision.RecordCrash -> ActionBanner(
                         title = "Abnormal Exit (${recovery.exitCode})",
                         message = recovery.message,
-                        containerColor = BedrockColors.GraphiteElevated,
+                        containerColor = BedrockColors.WarningContainer,
                         borderColor = BedrockColors.StatusWarning,
                         onDismiss = onDismissRecovery,
                     )
@@ -281,7 +305,7 @@ fun DashboardContent(
                 containerColor = BedrockColors.GraphiteElevated,
                 borderColor = heroBorderColor,
                 contentPadding = PaddingValues(18.dp),
-                verticalSpacing = 14.dp,
+                verticalSpacing = 12.dp,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -296,40 +320,53 @@ fun DashboardContent(
                             text = selected?.name ?: "No Server Selected",
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = state.serverSubtitle,
                             style = BedrockNumericStyles.labelNumeric,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     DashboardStatusPill(kind = state.statusKind)
                 }
 
-                when (val srvState = state.runtimeState.serverState) {
-                    is ServerState.Preparing -> {
-                        if (!state.anotherServerIsRunning) {
+                val srvState = state.runtimeState.serverState
+                val showSelectedRuntimeDetails = !state.anotherServerIsRunning && (
+                    srvState is ServerState.Preparing ||
+                        srvState is ServerState.Starting ||
+                        srvState is ServerState.Stopping ||
+                        srvState is ServerState.Running ||
+                        srvState is ServerState.Failed
+                    )
+
+                if (showSelectedRuntimeDetails) {
+                    when (srvState) {
+                        is ServerState.Preparing -> {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             Text(
                                 text = srvState.step,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    }
-                    ServerState.Starting -> {
-                        if (!state.anotherServerIsRunning) {
+                        ServerState.Starting -> {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             Text(
                                 text = "Starting PRoot + Box64 + bedrock_server…",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    }
-                    ServerState.Stopping -> {
-                        if (!state.anotherServerIsRunning) {
+                        ServerState.Stopping -> {
                             LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
                                 color = BedrockColors.StatusWarning,
@@ -340,56 +377,52 @@ fun DashboardContent(
                                 color = BedrockColors.StatusWarning,
                             )
                         }
-                    }
-                    is ServerState.Running -> {
-                        if (!state.anotherServerIsRunning) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "Players ${srvState.onlinePlayers}/${srvState.maxPlayers}",
-                                    style = BedrockNumericStyles.bodyNumeric,
-                                    color = BedrockColors.TextPrimary,
-                                )
-                                Text(
-                                    text = "PID ${srvState.pid} • Started ${formatClockTime(srvState.startedAtEpochMs)}",
-                                    style = BedrockNumericStyles.labelNumeric,
-                                    color = BedrockColors.TextSecondary,
-                                )
-                            }
+                        is ServerState.Running -> {
                             if (state.runtimeState.acceptingClients || state.runtimeState.signalingReady) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (state.runtimeState.acceptingClients) {
                                         StatusPill(
                                             text = "Accepting Clients",
-                                            containerColor = BedrockColors.GraphiteBase,
+                                            containerColor = BedrockColors.OnlineContainer,
                                             borderColor = BedrockColors.StatusOnline,
+                                            textColor = BedrockColors.StatusOnline,
                                         )
                                     }
                                     if (state.runtimeState.signalingReady) {
                                         StatusPill(
                                             text = "Signaling Signed In",
-                                            containerColor = BedrockColors.GraphiteBase,
+                                            containerColor = BedrockColors.CobaltMuted,
                                             borderColor = BedrockColors.CobaltAccent,
                                         )
                                     }
                                 }
                             }
                         }
-                    }
-                    is ServerState.Failed -> {
-                        if (!state.anotherServerIsRunning) {
+                        is ServerState.Failed -> {
                             Text(
                                 text = srvState.reason,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = BedrockColors.StatusError,
                             )
                         }
+                        ServerState.Stopped -> Unit
                     }
-                    ServerState.Stopped -> Unit
+
+                    if (srvState is ServerState.Preparing ||
+                        srvState is ServerState.Starting ||
+                        srvState is ServerState.Running ||
+                        srvState is ServerState.Failed
+                    ) {
+                        LiveMetadataStrip(
+                            serverState = srvState,
+                            selected = selected,
+                            state = state,
+                        )
+                        MiniLiveOutputWell(
+                            consoleSnapshotsFlow = consoleSnapshotsFlow,
+                            onNavigateToConsole = onNavigateToConsole,
+                        )
+                    }
                 }
 
                 if (state.anotherServerIsRunning) {
@@ -475,11 +508,166 @@ fun DashboardContent(
                 addressText = state.activeAddress,
                 subtitle = state.activeAddressSubtitle,
                 onCopyClick = onCopyAddressClick,
+                copyEnabled = state.isCopyableAddress,
             )
         }
 
         item(key = "hardware-telemetry-card") {
             telemetryCard()
+        }
+    }
+}
+
+@Composable
+private fun LiveMetadataStrip(
+    serverState: ServerState,
+    selected: ServerInstance?,
+    state: DashboardUiState,
+) {
+    val startedAt = (serverState as? ServerState.Running)?.startedAtEpochMs
+    var nowMs by remember(startedAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    if (startedAt != null) {
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(lifecycleOwner, startedAt) {
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    nowMs = System.currentTimeMillis()
+                    delay(15_000L)
+                }
+            }
+        }
+    }
+
+    val uptimeText = if (startedAt != null) {
+        formatUptimeCompact((nowMs - startedAt).coerceAtLeast(0L))
+    } else {
+        "—"
+    }
+    val playersText = if (serverState is ServerState.Running) {
+        "${serverState.onlinePlayers}/${serverState.maxPlayers}"
+    } else {
+        "0/—"
+    }
+    val effectivePreset = state.runtimeState.presetOverride ?: selected?.box64Preset
+    val presetName = effectivePreset?.displayName ?: "Balanced"
+    val degradedSeccomp = (state.diagnostics?.isDegradedNoSeccomp == true) ||
+        state.persistedSelfCheckDegradedNoSeccomp ||
+        state.serverSettings.forceNoSeccomp
+    val seccompLabel = if (degradedSeccomp) "Fallback" else "ON"
+    val portText = ":${selected?.ipv4Port ?: 19132}"
+
+    Surface(
+        color = BedrockColors.TerminalWell,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Uptime $uptimeText • Players $playersText",
+                    style = BedrockNumericStyles.labelNumeric,
+                    color = BedrockColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Port $portText",
+                    style = BedrockNumericStyles.labelNumeric,
+                    color = BedrockColors.CobaltAccent,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Text(
+                text = "Engine Box64 v0.4.4 • $presetName • Seccomp $seccompLabel",
+                style = BedrockNumericStyles.labelNumeric,
+                color = BedrockColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MiniLiveOutputWell(
+    consoleSnapshotsFlow: Flow<List<ConsoleLine>>,
+    onNavigateToConsole: () -> Unit,
+) {
+    val lines by consoleSnapshotsFlow.collectAsStateWithLifecycle(
+        initialValue = emptyList(),
+        minActiveState = Lifecycle.State.RESUMED,
+    )
+    val tailLines = remember(lines) { lines.takeLast(3) }
+
+    Surface(
+        color = BedrockColors.TerminalWell,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onNavigateToConsole),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Live Output",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = BedrockColors.TextSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "Open Console ›",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = BedrockColors.CobaltAccent,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            if (tailLines.isEmpty()) {
+                Text(
+                    text = "Waiting for server log output…",
+                    style = BedrockNumericStyles.labelNumeric,
+                    color = BedrockColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                tailLines.forEach { entry ->
+                    val lineColor = when (entry.tag) {
+                        ConsoleLineTag.HOST -> BedrockColors.CobaltAccent
+                        ConsoleLineTag.SCRIPTING -> BedrockColors.ScriptingBlue
+                        ConsoleLineTag.ERROR -> BedrockColors.StatusError
+                        ConsoleLineTag.SERVER_STARTED,
+                        ConsoleLineTag.ACCEPTING_CLIENTS,
+                        ConsoleLineTag.PLAYER_JOIN,
+                        -> BedrockColors.StatusOnline
+                        else -> BedrockColors.TextPrimary
+                    }
+                    Text(
+                        text = entry.text,
+                        style = BedrockNumericStyles.labelNumeric,
+                        color = lineColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -493,10 +681,10 @@ private fun DashboardStatusPill(kind: DashboardStatusKind) {
         DashboardStatusKind.STARTING,
         -> Triple(BedrockColors.CobaltMuted, BedrockColors.CobaltAccent, BedrockColors.TextPrimary)
         DashboardStatusKind.ONLINE ->
-            Triple(BedrockColors.GraphiteElevated, BedrockColors.StatusOnline, BedrockColors.StatusOnline)
+            Triple(BedrockColors.OnlineContainer, BedrockColors.StatusOnline, BedrockColors.StatusOnline)
         DashboardStatusKind.DEGRADED_NO_SECCOMP,
         DashboardStatusKind.STOPPING,
-        -> Triple(BedrockColors.GraphiteElevated, BedrockColors.StatusWarning, BedrockColors.StatusWarning)
+        -> Triple(BedrockColors.WarningContainer, BedrockColors.StatusWarning, BedrockColors.StatusWarning)
         DashboardStatusKind.CRASH_HALTED,
         DashboardStatusKind.FAILED,
         -> Triple(BedrockColors.StatusErrorContainer, BedrockColors.StatusError, BedrockColors.TextPrimary)

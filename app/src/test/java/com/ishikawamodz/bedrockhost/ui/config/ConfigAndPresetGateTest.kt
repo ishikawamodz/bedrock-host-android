@@ -214,4 +214,52 @@ class ConfigAndPresetGateTest {
         collectJob.cancel()
         manager.shutdown()
     }
+
+    @Test
+    fun `saveProperties refuses to overwrite newly selected server when loadedForServerId does not match`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers-cross")
+        val cacheDir = tempFolder.newFolder("box64_cache_cross")
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = serversRoot,
+            nowEpochMs = { 1_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val first = repo.ensureDefaultServerIfEmpty().selectedServer!!
+        val second = repo.createServer("Second Server", 19134, 19135).getOrThrow()
+        repo.selectServer(first.id)
+
+        val firstProps = File(repo.serverDirectory(first.id), "server.properties").apply {
+            writeText("server-name=First Server\n")
+        }
+        val secondProps = File(repo.serverDirectory(second.id), "server.properties").apply {
+            writeText("server-name=Second Server\n")
+        }
+
+        val manager = createFakeManager(cacheDir)
+        val vm = ConfigViewModel(
+            serverRepository = repo,
+            serverManager = manager,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+        vm.loadForSelectedServer()
+        advanceUntilIdle()
+
+        // User edits first server in buffer, then selected server changes before loadForSelectedServer() runs
+        vm.updatePropertyValue("server-name", "Edited First")
+        repo.selectServer(second.id)
+        advanceUntilIdle()
+
+        // Attempt save BEFORE loadForSelectedServer() updates buffer to second server -> must refuse!
+        vm.saveProperties()
+        advanceUntilIdle()
+
+        assertEquals("server-name=Second Server\n", secondProps.readText())
+        assertEquals("server-name=First Server\n", firstProps.readText())
+
+        collectJob.cancel()
+        manager.shutdown()
+    }
 }
