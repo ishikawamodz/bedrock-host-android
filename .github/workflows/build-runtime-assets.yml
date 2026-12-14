@@ -475,6 +475,7 @@ jobs:
             RELEASE_TAG="${{ inputs.release_tag }}"
           fi
           RELEASE_TAG="${RELEASE_TAG:-runtime-assets-v1}"
+          export RELEASE_TAG
           echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
 
           (
