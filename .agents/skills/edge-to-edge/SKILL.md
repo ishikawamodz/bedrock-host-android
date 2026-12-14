@@ -20,7 +20,7 @@ metadata:
 ## Prerequisites
 
 - Project **MUST** use Android Jetpack Compose.
-- Project **MUST** target SDK 35 or later. If the SDK is lower than 35, increase the SDK to 35.
+- Project intentionally locks targetSdk = 28 (compileSdk = 36) for sideloaded W^X rootfs execution — NEVER bump targetSdk above 28; still call enableEdgeToEdge().
 
 ## Step 1: plan
 

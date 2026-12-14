@@ -24,14 +24,21 @@ Applies to `.zip`, `.mcpack`, `.mcaddon`, `.mcworld`, BDS `bedrock-server-*.zip`
   }
   ```
 - Reject absolute names (`/…`, `C:\…`), `..` segments, and backslash-separated names before resolving.
-- Tar: allow only regular files, directories, and symlinks/hardlinks whose **resolved target** also stays
-  inside the root (resolve relative to the link's parent). Skip device nodes, FIFOs, and sockets.
-  Never follow a symlink created earlier in the same archive when writing a later entry
-  (check `Files.isSymbolicLink` on every parent; use `LinkOption.NOFOLLOW_LINKS`).
+- Tar: allow only regular files, directories, and symlinks whose **resolved target** stays inside the root
+  (resolve relative to the link's parent). For Ubuntu rootfs archives, absolute symlink targets
+  (e.g. `/lib/aarch64-linux-gnu/...`) are allowed **ONLY** when virtually resolved inside `rootfs`
+  (PRoot `-r <rootfs>` semantics: resolve leading `/` relative to `rootfs`, reject any `..` traversal
+  escaping `rootfs`; reject absolute symlinks for non-rootfs archives).
+- **Forbid `Files.createLink()` hardlinks** on Android SELinux — copy the resolved target file bytes
+  instead (and build rootfs tarballs with `tar --hard-dereference`).
+- Skip device nodes, FIFOs, and sockets. Never follow a symlink created earlier in the same archive
+  when writing a later entry (check `Files.isSymbolicLink` on every parent; use `LinkOption.NOFOLLOW_LINKS`).
 - Never preserve setuid/setgid bits; mask modes with `0o755` / `0o644`.
 - Cap total uncompressed bytes, entry count, and per-entry size (zip-bomb guard). Fail closed.
 - Extract into a temp sibling dir, then atomically rename into place; delete the temp dir on failure.
-- Tests: `../evil`, `/etc/passwd`, `a/../../x`, `a\..\x`, symlink `-> /data`, symlink-then-file chain, oversized entry.
+- Tests: `../evil`, `/etc/passwd`, `a/../../x`, `a\..\x`, symlink `-> /data` (rejected for non-rootfs),
+  virtual rootfs absolute symlink allowlist vs escape (`-> /../../etc/passwd`), symlink-then-file chain,
+  hardlink copy/rejection, oversized entry.
 
 ## 2. ServerDocumentsProvider containment
 
@@ -41,8 +48,11 @@ Applies to `.zip`, `.mcpack`, `.mcaddon`, `.mcworld`, BDS `bedrock-server-*.zip`
 - Treat document IDs as untrusted input: reject `..`, NUL, and absolute paths; never concatenate strings.
 - `renameDocument` / `createDocument` display names: reject `/`, `\`, NUL, `.`, `..`; enforce length ≤ 255.
 - Never expose `rootfs/`, `runtime/`, binaries, `keys/` secrets, or the panel PIN store through the provider.
+- Enforce a **live LevelDB write-lock** on `<runningServer>/worlds/*/db/*` while BDS is running:
+  reject write, truncate, rename, delete, and move mutations on active LevelDB database files to prevent corruption.
 - Re-check containment after creating or renaming files, because a symlink inside the tree may point outside.
-- Tests: ID `servers/../shared_prefs`, symlink inside `servers/` pointing outside, rename to `../x`.
+- Tests: ID `servers/../shared_prefs`, symlink inside `servers/` pointing outside, rename to `../x`,
+  mutating `<runningServer>/worlds/<world>/db/CURRENT` while BDS is running -> rejected.
 
 ## 3. BDS stdin command sanitization
 
@@ -68,7 +78,10 @@ Applies to `.zip`, `.mcpack`, `.mcaddon`, `.mcworld`, BDS `bedrock-server-*.zip`
 
 ## 5. SHA-256 verification of downloaded artifacts
 
-- Applies to `proot`, `proot_loader`, `box64`, `playit-cli`, ARM64 Ubuntu rootfs, and BDS zips.
+- Applies to Android Bionic `libproot.so` + `libproot_loader.so` (`jniLibs/arm64-v8a/`),
+  CI-built Ubuntu 24.04 ARM64 rootfs tarball (`ubuntu-24.04-bds-rootfs-arm64.tar.gz` containing
+  rootfs-baked `/usr/local/bin/box64`), optional on-demand static `playitd-linux-aarch64`, and
+  official BDS `bedrock-server-*.zip` archives.
 - Pin expected digests in source (a versioned `ArtifactManifest`), never fetch the digest from the same host as the file.
 - Download over HTTPS to a temp file, stream through `MessageDigest.getInstance("SHA-256")`,
   compare hex lowercase with constant-time equality, then atomically move into place and `setExecutable(true, true)`.
