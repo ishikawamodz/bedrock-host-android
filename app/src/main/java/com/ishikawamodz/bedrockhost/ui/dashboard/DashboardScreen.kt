@@ -43,6 +43,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
@@ -549,7 +550,7 @@ private fun LiveMetadataStrip(
         "0/—"
     }
     val effectivePreset = state.runtimeState.presetOverride ?: selected?.box64Preset
-    val presetName = effectivePreset?.displayName ?: "Balanced"
+    val presetName = effectivePreset?.displayName ?: Box64Preset.BALANCED.displayName
     val degradedSeccomp = (state.diagnostics?.isDegradedNoSeccomp == true) ||
         state.persistedSelfCheckDegradedNoSeccomp ||
         state.serverSettings.forceNoSeccomp

@@ -16,27 +16,27 @@ class DashboardFormattingTest {
     @Test
     fun `formatServerSubtitle formats uninstalled, installed, and versioned labels cleanly`() {
         assertEquals(
-            "No BDS installed • Balanced",
+            "No BDS installed • Default",
             formatServerSubtitle(
                 serverVersion = null,
                 bdsBinaryInstalled = false,
-                presetDisplayName = "Balanced",
+                presetDisplayName = Box64Preset.BALANCED.displayName,
             ),
         )
         assertEquals(
-            "No BDS installed • Balanced",
+            "No BDS installed • Default",
             formatServerSubtitle(
                 serverVersion = "",
                 bdsBinaryInstalled = false,
-                presetDisplayName = "Balanced",
+                presetDisplayName = "Default",
             ),
         )
         assertEquals(
-            "BDS 1.21.90.3 • Balanced",
+            "BDS 1.21.90.3 • Default",
             formatServerSubtitle(
                 serverVersion = "1.21.90.3",
                 bdsBinaryInstalled = true,
-                presetDisplayName = "Balanced",
+                presetDisplayName = "Default",
             ),
         )
         assertEquals(
@@ -47,6 +47,7 @@ class DashboardFormattingTest {
                 presetDisplayName = "Safe",
             ),
         )
+        assertEquals("No BDS installed • Default", DashboardUiState().serverSubtitle)
     }
 
     @Test

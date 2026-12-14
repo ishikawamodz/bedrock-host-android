@@ -90,11 +90,12 @@ class DataStoreHostStateStore(
     private val dataStore: DataStore<Preferences>,
 ) : HostStateStore {
 
-    private companion object {
-        val KEY_SNAPSHOT_JSON = stringPreferencesKey("host_store_json_v1")
-        val JSON = Json {
+    internal companion object {
+        private val KEY_SNAPSHOT_JSON = stringPreferencesKey("host_store_json_v1")
+        internal val JSON = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
+            coerceInputValues = true
         }
     }
 

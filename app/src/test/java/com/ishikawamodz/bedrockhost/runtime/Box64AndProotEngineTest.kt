@@ -54,32 +54,53 @@ class Box64AndProotEngineTest {
 
     @Test
     fun `Box64Preset sets exact upstream env vars and never sets BOX64_DYNACACHE_COMPRESS`() {
+        assertEquals(listOf(Box64Preset.BALANCED, Box64Preset.SAFE), Box64Preset.entries)
+        assertEquals("Default", Box64Preset.BALANCED.displayName)
+        assertEquals("Safe", Box64Preset.SAFE.displayName)
+
         val balanced = Box64Preset.BALANCED.toEnvMap()
-        assertEquals("2", balanced["BOX64_DYNAREC_BIGBLOCK"])
-        assertEquals("512", balanced["BOX64_DYNAREC_FORWARD"])
-        assertEquals("2", balanced["BOX64_DYNAREC_CALLRET"])
-        assertEquals("1", balanced["BOX64_DYNAREC_STRONGMEM"])
-        assertEquals("1", balanced["BOX64_DYNAREC_WEAKBARRIER"])
-        assertEquals("1", balanced["BOX64_DYNAREC_FASTROUND"])
-        assertEquals("1", balanced["BOX64_DYNACACHE"])
-        assertEquals("256", balanced["BOX64_DYNACACHE_LIMIT"])
-        assertEquals("/box64_cache", balanced["BOX64_DYNACACHE_FOLDER"])
-        assertEquals("1", balanced["BOX64_NOBANNER"])
-        assertEquals("0", balanced["BOX64_LOG"])
+        assertEquals(
+            mapOf(
+                "BOX64_DYNAREC" to "1",
+                "BOX64_DYNAREC_BIGBLOCK" to "1",
+                "BOX64_DYNAREC_FORWARD" to "512",
+                "BOX64_DYNAREC_CALLRET" to "2",
+                "BOX64_DYNAREC_STRONGMEM" to "2",
+                "BOX64_DYNAREC_WEAKBARRIER" to "1",
+                "BOX64_DYNAREC_SAFEFLAGS" to "1",
+                "BOX64_DYNAREC_NATIVEFLAGS" to "1",
+                "BOX64_DYNAREC_FASTROUND" to "1",
+                "BOX64_DYNAREC_FASTNAN" to "1",
+                "BOX64_DYNACACHE" to "1",
+                "BOX64_DYNACACHE_LIMIT" to "256",
+                "BOX64_DYNACACHE_FOLDER" to "/box64_cache",
+                "BOX64_NOBANNER" to "1",
+                "BOX64_LOG" to "0",
+            ),
+            balanced,
+        )
         assertFalse(balanced.containsKey("BOX64_DYNACACHE_COMPRESS"))
         assertFalse(balanced.containsKey("BOX64_DYNAREC_PAUSE"))
 
-        val fast = Box64Preset.FAST.toEnvMap(dynarecPause = true)
-        assertTrue(Box64Preset.FAST.requiresDataLossWarning)
-        assertEquals("0", fast["BOX64_DYNAREC_STRONGMEM"])
-        assertEquals("3", fast["BOX64_DYNAREC_BIGBLOCK"])
-        assertEquals("1", fast["BOX64_DYNAREC_PAUSE"])
+        val balancedPaused = Box64Preset.BALANCED.toEnvMap(dynarecPause = true)
+        assertEquals("1", balancedPaused["BOX64_DYNAREC_PAUSE"])
 
         val safe = Box64Preset.SAFE.toEnvMap()
-        assertEquals("0", safe["BOX64_DYNAREC_BIGBLOCK"])
-        assertEquals("2", safe["BOX64_DYNAREC_STRONGMEM"])
-        assertEquals("2", safe["BOX64_DYNAREC_SAFEFLAGS"])
-        assertEquals("0", safe["BOX64_DYNACACHE"])
+        assertEquals(
+            mapOf(
+                "BOX64_DYNAREC" to "1",
+                "BOX64_DYNAREC_BIGBLOCK" to "0",
+                "BOX64_DYNAREC_FORWARD" to "128",
+                "BOX64_DYNAREC_CALLRET" to "0",
+                "BOX64_DYNAREC_STRONGMEM" to "2",
+                "BOX64_DYNAREC_WEAKBARRIER" to "0",
+                "BOX64_DYNAREC_SAFEFLAGS" to "2",
+                "BOX64_DYNACACHE" to "0",
+                "BOX64_NOBANNER" to "1",
+                "BOX64_LOG" to "0",
+            ),
+            safe,
+        )
 
         val noCache = Box64Preset.BALANCED.toEnvMap(dynaCacheEnabled = false)
         assertEquals("0", noCache["BOX64_DYNACACHE"])
@@ -130,6 +151,18 @@ class Box64AndProotEngineTest {
         assertTrue(engine.fakeProcLoadavgFile.isFile)
         assertTrue(engine.fakeProcUptimeFile.isFile)
 
+        // Synthetic /sys/devices/system/cpu/* for lscpu (8 cores -> "0-7\n", mode 0644)
+        assertEquals("0-7\n", engine.fakeSysCpuPossibleFile.readText())
+        assertEquals("0-7\n", engine.fakeSysCpuOnlineFile.readText())
+        assertEquals("0-7\n", engine.fakeSysCpuPresentFile.readText())
+        assertEquals(
+            420,
+            posix.chmodCalls.last { it.path == engine.fakeSysCpuOnlineFile.absolutePath }.mode,
+        )
+        assertTrue(File(engine.rootfsDir, "sys/devices/system/cpu/possible").isFile)
+        assertTrue(File(engine.rootfsDir, "sys/devices/system/cpu/online").isFile)
+        assertTrue(File(engine.rootfsDir, "sys/devices/system/cpu/present").isFile)
+
         val spec = RuntimeLaunchSpec(
             command = listOf("/usr/local/bin/box64", "/server/bedrock_server"),
             workingDirectory = "/server",
@@ -153,12 +186,29 @@ class Box64AndProotEngineTest {
         assertTrue(cmd.contains("${engine.fakeProcStatFile.absolutePath}:/proc/stat"))
         assertTrue(cmd.contains("${engine.fakeProcLoadavgFile.absolutePath}:/proc/loadavg"))
         assertTrue(cmd.contains("${engine.fakeProcUptimeFile.absolutePath}:/proc/uptime"))
+        assertTrue(cmd.contains("${engine.fakeSysCpuPossibleFile.absolutePath}:/sys/devices/system/cpu/possible"))
+        assertTrue(cmd.contains("${engine.fakeSysCpuOnlineFile.absolutePath}:/sys/devices/system/cpu/online"))
+        assertTrue(cmd.contains("${engine.fakeSysCpuPresentFile.absolutePath}:/sys/devices/system/cpu/present"))
         assertTrue(cmd.contains("${engine.box64CacheDir.absolutePath}:/box64_cache"))
         assertTrue(cmd.contains("/dev/urandom:/dev/urandom"))
         assertTrue(cmd.contains("/dev/null:/dev/null"))
 
         val noLink2SymCmd = engine.buildProotCommand(spec, enableLink2Symlink = false)
         assertFalse(noLink2SymCmd.contains("--link2symlink"))
+
+        // Single-core synthetic CPU topology writes "0\n"
+        val singleCoreEngine = ProotRuntimeEngine(
+            filesDir = tempFolder.newFolder("files-1core"),
+            cacheDir = tempFolder.newFolder("cache-1core"),
+            nativeLibraryDir = nativeLibDir,
+            posixOps = posix,
+            cpuCoreCountProvider = { 1 },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        singleCoreEngine.prepareRootfsHygiene()
+        assertEquals("0\n", singleCoreEngine.fakeSysCpuPossibleFile.readText())
+        assertEquals("0\n", singleCoreEngine.fakeSysCpuOnlineFile.readText())
+        assertEquals("0\n", singleCoreEngine.fakeSysCpuPresentFile.readText())
 
         val env = engine.buildSanitizedEnvironment(spec.environment, useNoSeccomp = false)
         assertFalse(env.containsKey("LD_PRELOAD"))
