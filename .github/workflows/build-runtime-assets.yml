@@ -1,0 +1,562 @@
+name: Build Runtime Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to create or update"
+        required: false
+        default: "runtime-assets-v1"
+        type: string
+  push:
+    tags:
+      - "runtime-assets-*"
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: "r27c"
+  TALLOC_VERSION: "2.5.0"
+  TALLOC_SHA256: "912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007"
+  PROOT_REPO: "https://github.com/termux/proot.git"
+  PROOT_COMMIT: "313522956f1b189a231ae26e06b345c323eb8f44"
+  PROOT_VERSION: "5.1.107.105"
+  BOX64_VERSION: "v0.4.4"
+  BOX64_X86_LIBS_SHA256: "1d4a8787a8a92267c1be673ec194c69e3bb33d14c800575d94131084142fcff0"
+  PLAYIT_VERSION: "v2.1.0"
+  PLAYIT_DEB_SHA256: "14c2d35946afd4b45db334eb11ee43ac28137ecddbd957f9b5e1681799c8dc36"
+  PLAYIT_BIN_SHA256: "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538"
+
+jobs:
+  build-proot:
+    name: Build Bionic PRoot + Loader (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            ca-certificates \
+            curl \
+            gawk \
+            git \
+            make \
+            python3 \
+            unzip
+          if ! awk --version 2>&1 | grep -qi "GNU Awk"; then
+            sudo update-alternatives --set awk /usr/bin/gawk
+          fi
+          awk --version | grep -qi "GNU Awk"
+
+      - name: Download and extract Android NDK r27c
+        run: |
+          NDK_ARCHIVE="$RUNNER_TEMP/android-ndk-${NDK_VERSION}-linux.zip"
+          curl -fsSL --retry 3 "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o "$NDK_ARCHIVE"
+          unzip -q "$NDK_ARCHIVE" -d "$RUNNER_TEMP/ndk"
+          rm -f "$NDK_ARCHIVE"
+          echo "NDK_HOME=$RUNNER_TEMP/ndk/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build static libtalloc 2.5.0 (no waf)
+        run: |
+          TALLOC_ARCHIVE="$RUNNER_TEMP/talloc-${TALLOC_VERSION}.tar.gz"
+          curl -fsSL --retry 3 "https://www.samba.org/ftp/talloc/talloc-${TALLOC_VERSION}.tar.gz" -o "$TALLOC_ARCHIVE"
+          echo "${TALLOC_SHA256}  ${TALLOC_ARCHIVE}" | sha256sum -c -
+          tar -xzf "$TALLOC_ARCHIVE" -C "$RUNNER_TEMP"
+          rm -f "$TALLOC_ARCHIVE"
+
+          TALLOC_SRC="$RUNNER_TEMP/talloc-${TALLOC_VERSION}"
+          TALLOC_STAGE="$RUNNER_TEMP/talloc-stage"
+          mkdir -p "$TALLOC_STAGE"
+
+          cat <<'EOF' > "$TALLOC_STAGE/talloc-config.h"
+          #ifndef TALLOC_CONFIG_H
+          #define TALLOC_CONFIG_H
+
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <stdarg.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <errno.h>
+          #include <limits.h>
+          #include <unistd.h>
+          #include <sys/types.h>
+
+          #define TALLOC_BUILD_VERSION_MAJOR 2
+          #define TALLOC_BUILD_VERSION_MINOR 5
+          #define TALLOC_BUILD_VERSION_RELEASE 0
+
+          #define HAVE_SYS_AUXV_H 1
+          #define HAVE_GETAUXVAL 1
+          #define HAVE_CONSTRUCTOR_ATTRIBUTE 1
+          #define HAVE_VA_COPY 1
+          #define HAVE_INTPTR_T 1
+          #define HAVE_STDINT_H 1
+          #define HAVE_STDBOOL_H 1
+          #define HAVE_STRNLEN 1
+
+          #ifndef _PUBLIC_
+          #define _PUBLIC_
+          #endif
+
+          #ifndef MIN
+          #define MIN(a, b) ((a) < (b) ? (a) : (b))
+          #endif
+
+          static inline void *talloc_memset_explicit(void *s, int c, size_t n) {
+              volatile unsigned char *p = (volatile unsigned char *)s;
+              while (n--) {
+                  *p++ = (unsigned char)c;
+              }
+              return s;
+          }
+          #define memset_explicit talloc_memset_explicit
+
+          #endif /* TALLOC_CONFIG_H */
+          EOF
+
+          printf '#include "talloc-config.h"\n' > "$TALLOC_STAGE/replace.h"
+          cp "$TALLOC_SRC/talloc.h" "$TALLOC_STAGE/talloc.h"
+
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          "$TOOLCHAIN/bin/aarch64-linux-android28-clang" \
+            -Wall -Wextra -Werror=implicit-function-declaration -O2 -fPIC \
+            -I"$TALLOC_STAGE" -I"$TALLOC_SRC" \
+            -c "$TALLOC_SRC/talloc.c" -o "$TALLOC_STAGE/talloc.o"
+          "$TOOLCHAIN/bin/llvm-ar" rcs "$TALLOC_STAGE/libtalloc.a" "$TALLOC_STAGE/talloc.o"
+          ls -lh "$TALLOC_STAGE/libtalloc.a"
+          echo "TALLOC_STAGE=$TALLOC_STAGE" >> "$GITHUB_ENV"
+
+      - name: Checkout termux/proot at pinned commit SHA
+        run: |
+          PROOT_DIR="$RUNNER_TEMP/proot-src"
+          mkdir -p "$PROOT_DIR"
+          git -C "$PROOT_DIR" init
+          git -C "$PROOT_DIR" remote add origin "$PROOT_REPO"
+          git -C "$PROOT_DIR" fetch --depth 1 origin "$PROOT_COMMIT"
+          git -C "$PROOT_DIR" checkout FETCH_HEAD
+          test "$(git -C "$PROOT_DIR" rev-parse HEAD)" = "$PROOT_COMMIT"
+          echo "PROOT_DIR=$PROOT_DIR" >> "$GITHUB_ENV"
+
+      - name: Patch PRoot sources for arm64-v8a Bionic 16 KB pages
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          proot_dir = Path(os.environ["PROOT_DIR"])
+
+          # 1. Ensure #include <string.h> in ashmem_memfd.c
+          ashmem = proot_dir / "src/extension/ashmem_memfd/ashmem_memfd.c"
+          text = ashmem.read_text(encoding="utf-8")
+          if "#include <string.h>" not in text:
+              anchor = "#include <stdlib.h>\n"
+              assert anchor in text, "Missing #include <stdlib.h> anchor in ashmem_memfd.c"
+              text = text.replace(anchor, anchor + "#include <string.h>\n", 1)
+              ashmem.write_text(text, encoding="utf-8")
+
+          # 2. Disable 32-bit loader in ARM64 section of arch.h (arm64-v8a only)
+          arch_h = proot_dir / "src/arch.h"
+          arch_text = arch_h.read_text(encoding="utf-8")
+          arm64_start = arch_text.index("#elif defined(ARCH_ARM64)")
+          x86_start = arch_text.index("#elif defined(ARCH_X86)", arm64_start)
+          arm64_block = arch_text[arm64_start:x86_start]
+          target_32bit = "#define HAS_LOADER_32BIT true"
+          assert target_32bit in arm64_block, "Missing HAS_LOADER_32BIT in ARCH_ARM64 block"
+          arm64_block = arm64_block.replace(
+              target_32bit,
+              "/* #define HAS_LOADER_32BIT true (disabled: arm64-v8a only) */",
+              1,
+          )
+          arch_h.write_text(arch_text[:arm64_start] + arm64_block + arch_text[x86_start:], encoding="utf-8")
+
+          # 3. Enforce 16 KB page alignment on loader link flags in GNUmakefile
+          makefile = proot_dir / "src/GNUmakefile"
+          mk_text = makefile.read_text(encoding="utf-8")
+          loader_flag_anchor = "$(ROSEGMENT),-z,noexecstack\n"
+          assert loader_flag_anchor in mk_text, "Missing LOADER_LDFLAGS $(ROSEGMENT),-z,noexecstack anchor"
+          mk_text = mk_text.replace(
+              loader_flag_anchor,
+              "$(ROSEGMENT),-z,noexecstack,-z,max-page-size=16384,-z,common-page-size=16384\n",
+              1,
+          )
+          makefile.write_text(mk_text, encoding="utf-8")
+          PY
+
+      - name: Build libproot.so and libproot_loader.so
+        run: |
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android28-clang"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export OBJCOPY="$TOOLCHAIN/bin/llvm-objcopy"
+          export OBJDUMP="$TOOLCHAIN/bin/llvm-objdump"
+          export CPPFLAGS="-I${TALLOC_STAGE} -DARG_MAX=131072 -DVERSION=\\\"${PROOT_VERSION}\\\""
+          export LDFLAGS="-L${TALLOC_STAGE} -Wl,-z,max-page-size=16384,-z,common-page-size=16384"
+          export LOADER_LDFLAGS="-Wl,-z,max-page-size=16384,-z,common-page-size=16384"
+          export PROOT_UNBUNDLE_LOADER="$RUNNER_TEMP/proot-loader-stage"
+          mkdir -p "$PROOT_UNBUNDLE_LOADER"
+
+          make -C "$PROOT_DIR/src" V=1 -j"$(nproc)"
+
+          test -s "$PROOT_DIR/src/loader/loader-info.c"
+          OUT_DIR="$RUNNER_TEMP/proot-out"
+          mkdir -p "$OUT_DIR"
+          cp "$PROOT_DIR/src/proot" "$OUT_DIR/libproot.so"
+          cp "$PROOT_DIR/src/loader/loader" "$OUT_DIR/libproot_loader.so"
+          "$STRIP" "$OUT_DIR/libproot.so" "$OUT_DIR/libproot_loader.so"
+          chmod 0755 "$OUT_DIR/libproot.so" "$OUT_DIR/libproot_loader.so"
+          ls -lh "$OUT_DIR"
+
+      - name: Verify ELF architecture, dynamic deps, and 16 KB page alignment
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "proot-out"
+          for name in ("libproot.so", "libproot_loader.so"):
+              path = out_dir / name
+              hdr = subprocess.check_output(["readelf", "-h", str(path)], text=True)
+              assert "AArch64" in hdr, f"{name} is not AArch64:\n{hdr}"
+
+              dyn = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+              for forbidden in ("/data/data/com.termux", "RPATH", "RUNPATH", "libtalloc", "libandroid-shmem"):
+                  assert forbidden not in dyn, f"{name} has forbidden dynamic entry {forbidden}:\n{dyn}"
+
+              phdrs = subprocess.check_output(["readelf", "-lW", str(path)], text=True)
+              load_lines = [line.strip() for line in phdrs.splitlines() if line.strip().startswith("LOAD")]
+              assert load_lines, f"{name} has no LOAD segments:\n{phdrs}"
+              for line in load_lines:
+                  align = int(line.split()[-1], 16)
+                  assert align >= 0x4000 and align % 0x4000 == 0, (
+                      f"{name} LOAD segment is not 16 KB aligned (got {hex(align)}): {line}"
+                  )
+              print(f"{name}: verified AArch64, clean dynamic section, 16 KB LOAD alignment")
+          PY
+
+      - name: Upload PRoot ARM64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: proot-arm64
+          path: |
+            ${{ runner.temp }}/proot-out/libproot.so
+            ${{ runner.temp }}/proot-out/libproot_loader.so
+          if-no-files-found: error
+
+  build-box64-and-rootfs:
+    name: Build Box64 + Slim Ubuntu 24.04 ARM64 Rootfs
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            cmake \
+            curl \
+            g++ \
+            gcc \
+            git \
+            make \
+            python3 \
+            tar
+
+      - name: Build Box64 v0.4.4 natively for ARM64
+        run: |
+          BOX64_DIR="$RUNNER_TEMP/box64"
+          git clone --depth 1 --branch "$BOX64_VERSION" https://github.com/ptitSeb/box64.git "$BOX64_DIR"
+          mkdir -p "$BOX64_DIR/build"
+          cmake -S "$BOX64_DIR" -B "$BOX64_DIR/build" \
+            -DARM64=1 \
+            -DARM_DYNAREC=ON \
+            -DBAD_SIGNAL=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$BOX64_DIR/build" -j"$(nproc)"
+          test -x "$BOX64_DIR/build/box64"
+          readelf -h "$BOX64_DIR/build/box64"
+
+      - name: Fetch and verify Box64 x86_64 C++ runtime libraries
+        run: |
+          LIBS_ARCHIVE="$RUNNER_TEMP/box64-bundle-x86-libs-${BOX64_VERSION}.tar.gz"
+          curl -fsSL --retry 3 \
+            "https://github.com/ptitSeb/box64/releases/download/${BOX64_VERSION}/box64-bundle-x86-libs-${BOX64_VERSION}.tar.gz" \
+            -o "$LIBS_ARCHIVE"
+          echo "${BOX64_X86_LIBS_SHA256}  ${LIBS_ARCHIVE}" | sha256sum -c -
+
+          LIBS_EX="$RUNNER_TEMP/box64-libs-ex"
+          LIBS_STAGE="$RUNNER_TEMP/box64-x86-64-libs"
+          mkdir -p "$LIBS_EX" "$LIBS_STAGE"
+          tar -xzf "$LIBS_ARCHIVE" -C "$LIBS_EX"
+          rm -f "$LIBS_ARCHIVE"
+
+          cp -L "$LIBS_EX/usr/lib/box64-x86_64-linux-gnu/libstdc++.so.6" "$LIBS_STAGE/libstdc++.so.6"
+          cp -L "$LIBS_EX/usr/lib/box64-x86_64-linux-gnu/libgcc_s.so.1" "$LIBS_STAGE/libgcc_s.so.1"
+          readelf -h "$LIBS_STAGE/libstdc++.so.6" | grep -q "X86-64"
+          readelf -h "$LIBS_STAGE/libgcc_s.so.1" | grep -q "X86-64"
+
+      - name: Assemble slim Ubuntu 24.04 ARM64 rootfs tarball
+        run: |
+          docker pull --platform linux/arm64 ubuntu:24.04
+          CID=$(docker create --platform linux/arm64 ubuntu:24.04 sleep infinity)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker start "$CID"
+
+          docker exec "$CID" bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libcurl4t64 \
+              libssl3t64 \
+              zlib1g \
+              libbsd0 \
+              ca-certificates
+            update-ca-certificates
+
+            mkdir -p /usr/local/bin /usr/lib/box64-x86_64-linux-gnu /server /box64_cache /tmp
+            chmod 0777 /tmp
+
+            find /usr/share/doc -mindepth 1 -maxdepth 1 -type d | while read -r docdir; do
+              find "$docdir" -mindepth 1 ! -name "copyright" -delete
+            done
+            find /usr/share/doc -mindepth 1 -maxdepth 1 ! -type d -delete
+            rm -rf /usr/share/man/* /var/lib/apt/* /var/cache/apt/* /var/cache/debconf/* /var/lib/dpkg/info/* /var/lib/dpkg/updates/* /var/lib/dpkg/triggers/* /var/lib/dpkg/status-old /var/lib/dpkg/available*
+          '
+
+          docker cp "$RUNNER_TEMP/box64/build/box64" "$CID:/usr/local/bin/box64"
+          docker cp "$RUNNER_TEMP/box64-x86-64-libs/libstdc++.so.6" "$CID:/usr/lib/box64-x86_64-linux-gnu/libstdc++.so.6"
+          docker cp "$RUNNER_TEMP/box64-x86-64-libs/libgcc_s.so.1" "$CID:/usr/lib/box64-x86_64-linux-gnu/libgcc_s.so.1"
+          docker exec "$CID" chmod 0755 \
+            /usr/local/bin/box64 \
+            /usr/lib/box64-x86_64-linux-gnu/libstdc++.so.6 \
+            /usr/lib/box64-x86_64-linux-gnu/libgcc_s.so.1
+
+          docker stop "$CID"
+          docker export "$CID" -o "$RUNNER_TEMP/raw-rootfs.tar"
+
+          ROOTFS_STAGE="$RUNNER_TEMP/rootfs-stage"
+          sudo rm -rf "$ROOTFS_STAGE"
+          mkdir -p "$ROOTFS_STAGE"
+          sudo tar -xf "$RUNNER_TEMP/raw-rootfs.tar" -C "$ROOTFS_STAGE"
+          rm -f "$RUNNER_TEMP/raw-rootfs.tar"
+
+          sudo rm -f "$ROOTFS_STAGE/.dockerenv" "$ROOTFS_STAGE/etc/resolv.conf"
+          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "$ROOTFS_STAGE/etc/resolv.conf" >/dev/null
+          sudo chmod 0644 "$ROOTFS_STAGE/etc/resolv.conf"
+          sudo mkdir -p "$ROOTFS_STAGE/server" "$ROOTFS_STAGE/box64_cache" "$ROOTFS_STAGE/tmp"
+          sudo chmod 0777 "$ROOTFS_STAGE/tmp"
+
+          echo "--- Smoke testing box64 inside rootfs ---"
+          sudo chroot "$ROOTFS_STAGE" /usr/local/bin/box64 --version
+
+          OUT_DIR="$RUNNER_TEMP/rootfs-out"
+          mkdir -p "$OUT_DIR"
+          OUT_TAR="$OUT_DIR/ubuntu-24.04-bds-rootfs-arm64.tar.gz"
+          sudo tar --hard-dereference --numeric-owner --sort=name --mtime='UTC 2026-01-01' \
+            -czf "$OUT_TAR" -C "$ROOTFS_STAGE" .
+          sudo chown "$(id -u):$(id -g)" "$OUT_TAR"
+          sudo rm -rf "$ROOTFS_STAGE"
+          ls -lh "$OUT_TAR"
+
+      - name: Verify slim rootfs tarball invariants
+        run: |
+          python3 - <<'PY'
+          import os
+          import tarfile
+          from pathlib import Path
+
+          tar_path = Path(os.environ["RUNNER_TEMP"]) / "rootfs-out/ubuntu-24.04-bds-rootfs-arm64.tar.gz"
+          members = {}
+          hardlinks = []
+          specials = []
+          copyright_files = []
+
+          with tarfile.open(tar_path, "r:gz") as tf:
+              for m in tf.getmembers():
+                  members[m.name.lstrip("./")] = m
+                  if m.islnk():
+                      hardlinks.append((m.name, m.linkname))
+                  if m.ischr() or m.isblk() or m.isfifo():
+                      specials.append((m.name, m.type))
+                  if m.name.lstrip("./").startswith("usr/share/doc/") and m.name.endswith("/copyright"):
+                      copyright_files.append(m.name)
+
+          assert not hardlinks, f"Found forbidden hardlinks: {hardlinks[:10]}"
+          assert not specials, f"Found forbidden special files: {specials[:10]}"
+
+          required_files = [
+              "usr/local/bin/box64",
+              "usr/lib/box64-x86_64-linux-gnu/libstdc++.so.6",
+              "usr/lib/box64-x86_64-linux-gnu/libgcc_s.so.1",
+              "etc/resolv.conf",
+              "etc/ssl/certs/ca-certificates.crt",
+          ]
+          for req in required_files:
+              assert req in members and members[req].isreg(), f"Missing regular file: {req}"
+
+          for req_dir in ("server", "box64_cache", "tmp"):
+              assert req_dir in members and members[req_dir].isdir(), f"Missing directory: {req_dir}"
+
+          assert copyright_files, "No /usr/share/doc/*/copyright files preserved"
+          assert any("libcurl" in name for name in members), "libcurl library missing from rootfs"
+          assert any("libssl" in name for name in members), "libssl library missing from rootfs"
+          print(f"Verified rootfs tarball: {len(members)} entries, 0 hardlinks, {len(copyright_files)} copyright files")
+          PY
+
+      - name: Upload Ubuntu 24.04 ARM64 rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-arm64
+          path: ${{ runner.temp }}/rootfs-out/ubuntu-24.04-bds-rootfs-arm64.tar.gz
+          if-no-files-found: error
+
+  fetch-playit:
+    name: Fetch & Verify Playit Agent (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Download and extract static playitd from playit_arm64.deb
+        run: |
+          PLAYIT_DEB="$RUNNER_TEMP/playit_arm64.deb"
+          curl -fsSL --retry 3 \
+            "https://github.com/playit-cloud/playit-agent/releases/download/${PLAYIT_VERSION}/playit_arm64.deb" \
+            -o "$PLAYIT_DEB"
+          echo "${PLAYIT_DEB_SHA256}  ${PLAYIT_DEB}" | sha256sum -c -
+
+          PLAYIT_EX="$RUNNER_TEMP/playit-ex"
+          mkdir -p "$PLAYIT_EX"
+          dpkg-deb -x "$PLAYIT_DEB" "$PLAYIT_EX"
+          rm -f "$PLAYIT_DEB"
+
+          PLAYIT_SRC="$PLAYIT_EX/opt/playit/playitd"
+          test -f "$PLAYIT_SRC"
+          readelf -h "$PLAYIT_SRC" | grep -q "AArch64"
+          if readelf -l "$PLAYIT_SRC" | grep -q "INTERP"; then
+            echo "ERROR: playitd unexpectedly requires dynamic INTERP" >&2
+            exit 1
+          fi
+
+          echo "--- playitd --help ---"
+          "$PLAYIT_SRC" --help
+
+          OUT_DIR="$RUNNER_TEMP/playit-out"
+          mkdir -p "$OUT_DIR"
+          cp "$PLAYIT_SRC" "$OUT_DIR/playitd-linux-aarch64"
+          chmod 0755 "$OUT_DIR/playitd-linux-aarch64"
+          echo "${PLAYIT_BIN_SHA256}  ${OUT_DIR}/playitd-linux-aarch64" | sha256sum -c -
+          sha256sum "$OUT_DIR/playitd-linux-aarch64"
+
+      - name: Upload Playit ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: playit-arm64
+          path: ${{ runner.temp }}/playit-out/playitd-linux-aarch64
+          if-no-files-found: error
+
+  publish-runtime-assets:
+    name: Publish Runtime Assets Release
+    runs-on: ubuntu-24.04
+    needs: [build-proot, build-box64-and-rootfs, fetch-playit]
+    steps:
+      - name: Download job artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and runtime-manifest.json
+        run: |
+          DIST_DIR="$RUNNER_TEMP/dist"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          else
+            RELEASE_TAG="${{ inputs.release_tag }}"
+          fi
+          RELEASE_TAG="${RELEASE_TAG:-runtime-assets-v1}"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+
+          (
+            cd "$DIST_DIR"
+            sha256sum \
+              libproot.so \
+              libproot_loader.so \
+              ubuntu-24.04-bds-rootfs-arm64.tar.gz \
+              playitd-linux-aarch64 > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist_dir = Path(os.environ["RUNNER_TEMP"]) / "dist"
+          asset_specs = [
+              ("proot_bionic", "libproot.so", os.environ["PROOT_VERSION"], "arm64-v8a", True),
+              ("proot_loader_bionic", "libproot_loader.so", os.environ["PROOT_VERSION"], "arm64-v8a", True),
+              ("ubuntu_rootfs_arm64", "ubuntu-24.04-bds-rootfs-arm64.tar.gz", "24.04", "arm64-v8a", True),
+              ("playit_daemon_arm64", "playitd-linux-aarch64", os.environ["PLAYIT_VERSION"], "arm64-v8a", False),
+          ]
+
+          assets = {}
+          for key, filename, version, abi, required in asset_specs:
+              p = dist_dir / filename
+              data = p.read_bytes()
+              assets[key] = {
+                  "fileName": filename,
+                  "version": version,
+                  "abi": abi,
+                  "required": required,
+                  "sizeBytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          manifest = {
+              "schemaVersion": 1,
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "commitSha": os.environ["GITHUB_SHA"],
+              "generatedAtUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "components": {
+                  "prootVersion": os.environ["PROOT_VERSION"],
+                  "prootCommit": os.environ["PROOT_COMMIT"],
+                  "tallocVersion": os.environ["TALLOC_VERSION"],
+                  "box64Version": os.environ["BOX64_VERSION"],
+                  "playitVersion": os.environ["PLAYIT_VERSION"],
+              },
+              "assets": assets,
+          }
+
+          manifest_path = dist_dir / "runtime-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(manifest_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          DIST_DIR="$RUNNER_TEMP/dist"
+          FILES=(
+            "$DIST_DIR/libproot.so"
+            "$DIST_DIR/libproot_loader.so"
+            "$DIST_DIR/ubuntu-24.04-bds-rootfs-arm64.tar.gz"
+            "$DIST_DIR/playitd-linux-aarch64"
+            "$DIST_DIR/SHA256SUMS"
+            "$DIST_DIR/runtime-manifest.json"
+          )
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "Runtime Assets (${RELEASE_TAG})" \
+              --notes "Verified ARM64 runtime assets for bedrock-host-android (PRoot ${PROOT_VERSION}, Talloc ${TALLOC_VERSION}, Box64 ${BOX64_VERSION}, Playit ${PLAYIT_VERSION})."
+          fi

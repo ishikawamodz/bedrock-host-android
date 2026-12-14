@@ -34,19 +34,20 @@ Thumbs.db
 *~
 
 # --- Native binaries & runtime payloads (never commit) ---
-app/src/main/jniLibs/**/*.so
+app/src/main/jniLibs/
 runtime-cache/
 bedrock-server-*.zip
+ubuntu-24.04-bds-rootfs-*.tar.gz
 ubuntu-base-*.tar.gz
+playitd-linux-aarch64
 
 # --- Minecraft content ---
 *.mcworld
 *.mcpack
 *.mcaddon
 
-# --- Signing: release keys stay out; deterministic debug keystore is tracked ---
+# --- Signing: public-repo safe (never commit keystores or signing secrets) ---
 *.jks
 *.keystore
-release.keystore
 keystore.properties
-!signing/dev-debug.keystore
+signing/

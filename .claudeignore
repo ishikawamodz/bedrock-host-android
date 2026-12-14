@@ -4,3 +4,7 @@ app/build/
 .idea/
 app/src/main/jniLibs/
 runtime-cache/
+signing/
+*.keystore
+*.jks
+keystore.properties
