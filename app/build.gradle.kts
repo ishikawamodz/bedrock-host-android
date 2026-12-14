@@ -21,6 +21,16 @@ android {
         versionCode = 1
         versionName = "0.1.0-m3"
 
+        val rootfsSha256 = (findProperty("ROOTFS_SHA256") as? String)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("ROOTFS_SHA256")?.takeIf { it.isNotBlank() }
+            ?: "23bf8e134b518bcae2f1fb8cb3615841b15443f0560bc8e0a68a91ab2e4426ca"
+        val playitSha256 = (findProperty("PLAYIT_SHA256") as? String)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("PLAYIT_SHA256")?.takeIf { it.isNotBlank() }
+            ?: "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538"
+
+        buildConfigField("String", "ROOTFS_SHA256", "\"$rootfsSha256\"")
+        buildConfigField("String", "PLAYIT_SHA256", "\"$playitSha256\"")
+
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
