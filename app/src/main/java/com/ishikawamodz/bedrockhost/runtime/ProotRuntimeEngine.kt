@@ -8,14 +8,21 @@ import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -24,6 +31,8 @@ import java.io.OutputStreamWriter
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -137,11 +146,14 @@ class ProotRuntimeEngine(
     },
     private val memoryInfoProvider: () -> Pair<Long, Long> = { 0L to 0L },
     private val uptimeSecondsProvider: () -> Long = { 3_600L },
+    private val oneshotTimeoutMs: Long = DEFAULT_ONESHOT_TIMEOUT_MS,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : RuntimeEngine {
 
     companion object {
         const val ENGINE_ID = "proot-box64"
+        const val DEFAULT_ONESHOT_TIMEOUT_MS = 15_000L
+        private const val LAUNCH_OUTPUT_CHANNEL_CAPACITY = 512
         private const val MODE_TMP_WORLD = 511 // 0777
         private const val MODE_FILE_PLAIN = 420 // 0644
 
@@ -207,6 +219,26 @@ class ProotRuntimeEngine(
     val prootBinary: File get() = File(nativeLibraryDir, ArtifactManifest.PROOT_BIONIC.fileName)
     val prootLoaderBinary: File get() = File(nativeLibraryDir, ArtifactManifest.PROOT_LOADER_BIONIC.fileName)
 
+    fun restorePersistedSelfCheck(
+        box64Version: String?,
+        output: String?,
+        degradedNoSeccomp: Boolean,
+    ) {
+        if (!box64Version.isNullOrBlank()) {
+            lastBox64Version = box64Version
+        }
+        if (!output.isNullOrBlank()) {
+            lastSelfCheckOutput = output
+        }
+        isDegradedNoSeccomp = degradedNoSeccomp
+    }
+
+    fun clearSelfCheckState() {
+        lastBox64Version = null
+        lastSelfCheckOutput = null
+        isDegradedNoSeccomp = false
+    }
+
     fun prepareRootfsHygiene() {
         prootTmpDir.mkdirs()
         box64CacheDir.mkdirs()
@@ -216,15 +248,22 @@ class ProotRuntimeEngine(
         val rootfsBox64Cache = File(rootfsDir, "box64_cache").apply { mkdirs() }
         val rootfsTmp = File(rootfsDir, "tmp").apply { mkdirs() }
         val rootfsEtc = File(rootfsDir, "etc").apply { mkdirs() }
+        File(rootfsDir, "proc").mkdirs()
+        File(rootfsDir, "dev").mkdirs()
+        val rootfsDevShm = File(rootfsDir, "dev/shm").apply { mkdirs() }
         check(rootfsServer.isDirectory && rootfsBox64Cache.isDirectory) {
             "Failed to prepare rootfs runtime directories"
         }
         posixOps.chmod(rootfsTmp.absolutePath, MODE_TMP_WORLD)
+        posixOps.chmod(rootfsDevShm.absolutePath, MODE_TMP_WORLD)
 
         val dnsList = dnsServerProvider.getDnsServers().ifEmpty {
             AndroidDnsServerProvider.DEFAULT_DNS_SERVERS
         }
         val resolvFile = File(rootfsEtc, "resolv.conf")
+        if (Files.isSymbolicLink(resolvFile.toPath())) {
+            resolvFile.delete()
+        }
         val resolvContent = buildString {
             for (dns in dnsList) {
                 append("nameserver ").append(dns).append('\n')
@@ -317,6 +356,10 @@ class ProotRuntimeEngine(
         }
         args += listOf(
             "-b",
+            "/proc:/proc",
+            "-b",
+            "/dev/zero:/dev/zero",
+            "-b",
             "${fakeProcStatFile.absolutePath}:/proc/stat",
             "-b",
             "${fakeProcLoadavgFile.absolutePath}:/proc/loadavg",
@@ -360,6 +403,13 @@ class ProotRuntimeEngine(
     }
 
     override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+        if (processExecutor === SystemProcessExecutor &&
+            spec.command.firstOrNull() == "/usr/local/bin/box64"
+        ) {
+            check(File(rootfsDir, "usr/local/bin/box64").isFile) {
+                "Ubuntu rootfs / Box64 not installed"
+            }
+        }
         withContext(ioDispatcher) {
             prepareRootfsHygiene()
         }
@@ -370,40 +420,50 @@ class ProotRuntimeEngine(
         }
         val stdinWriter = BufferedWriter(OutputStreamWriter(child.stdinStream, StandardCharsets.UTF_8))
         val exitDeferred = CompletableDeferred<Int>()
+        val outputChannel = Channel<String>(
+            capacity = LAUNCH_OUTPUT_CHANNEL_CAPACITY,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val processScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-        val outputFlow: Flow<String> = channelFlow {
-            val stdoutJob = launch(ioDispatcher) {
-                BufferedReader(InputStreamReader(child.stdoutStream, StandardCharsets.UTF_8)).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        send(line)
-                    }
+        val stdoutJob = processScope.launch {
+            BufferedReader(InputStreamReader(child.stdoutStream, StandardCharsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    outputChannel.trySend(line)
                 }
             }
-            val stderrJob = launch(ioDispatcher) {
-                BufferedReader(InputStreamReader(child.stderrStream, StandardCharsets.UTF_8)).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        send(line)
-                    }
+        }
+        val stderrJob = processScope.launch {
+            BufferedReader(InputStreamReader(child.stderrStream, StandardCharsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    outputChannel.trySend(line)
                 }
             }
+        }
+
+        processScope.launch {
             try {
                 val code = runInterruptible(ioDispatcher) { child.waitForExit() }
                 stdoutJob.join()
                 stderrJob.join()
+                outputChannel.close()
                 exitDeferred.complete(code)
             } catch (t: Throwable) {
                 child.destroyForcibly()
+                outputChannel.close()
                 if (!exitDeferred.isCompleted) {
                     exitDeferred.completeExceptionally(t)
                 }
                 if (t is CancellationException) throw t
-                throw t
             } finally {
                 runCatching { stdinWriter.close() }
+                processScope.cancel()
             }
         }
+
+        val outputFlow: Flow<String> = outputChannel.receiveAsFlow()
 
         return object : RuntimeProcessHandle {
             override val pid: Long = child.pid
@@ -483,8 +543,15 @@ class ProotRuntimeEngine(
         val abis: Array<String>? = Build.SUPPORTED_ABIS
         val abi = abis?.firstOrNull()?.takeIf { it.isNotBlank() } ?: "arm64-v8a"
         val (totalRam, availRam) = memoryInfoProvider()
-        val markerPresent = File(rootfsDir, RuntimeProvisioner.ROOTFS_MARKER_FILE_NAME).isFile
-        val rootfsInstalled = markerPresent && File(rootfsDir, "usr/local/bin/box64").isFile
+        val markerFile = File(rootfsDir, RuntimeProvisioner.ROOTFS_MARKER_FILE_NAME)
+        val markerValid = markerFile.isFile && runCatching {
+            val storedDigest = markerFile.readText(StandardCharsets.UTF_8).trim()
+            ArtifactManifest.constantTimeHashEquals(
+                ArtifactManifest.UBUNTU_ROOTFS_ARM64.sha256,
+                storedDigest,
+            )
+        }.getOrDefault(false)
+        val rootfsInstalled = markerValid && File(rootfsDir, "usr/local/bin/box64").isFile
         val cacheSize = computeDirectorySize(box64CacheDir)
 
         RuntimeDiagnostics(
@@ -516,20 +583,29 @@ class ProotRuntimeEngine(
         val env = buildSanitizedEnvironment(spec.environment, useNoSeccomp = useNoSeccomp)
         val child = processExecutor.start(command, env, rootfsDir)
         try {
-            coroutineScope {
-                val stdoutDeferred = async {
-                    child.stdoutStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            withTimeout(oneshotTimeoutMs) {
+                coroutineScope {
+                    val stdoutDeferred = async {
+                        child.stdoutStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    }
+                    val stderrDeferred = async {
+                        child.stderrStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    }
+                    val code = runInterruptible { child.waitForExit() }
+                    RuntimeExecResult(
+                        exitCode = code,
+                        stdout = stdoutDeferred.await(),
+                        stderr = stderrDeferred.await(),
+                    )
                 }
-                val stderrDeferred = async {
-                    child.stderrStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                }
-                val code = runInterruptible { child.waitForExit() }
-                RuntimeExecResult(
-                    exitCode = code,
-                    stdout = stdoutDeferred.await(),
-                    stderr = stderrDeferred.await(),
-                )
             }
+        } catch (_: TimeoutCancellationException) {
+            child.destroyForcibly()
+            RuntimeExecResult(
+                exitCode = 124,
+                stdout = "",
+                stderr = "Command timed out after ${oneshotTimeoutMs}ms",
+            )
         } catch (t: Throwable) {
             child.destroyForcibly()
             if (t is CancellationException) throw t
@@ -545,13 +621,15 @@ class ProotRuntimeEngine(
     }
 
     private fun computeDirectorySize(dir: File): Long {
-        if (!dir.exists()) return 0L
+        if (!dir.exists() || Files.isSymbolicLink(dir.toPath())) return 0L
         var total = 0L
-        dir.walkTopDown().forEach { file ->
-            if (file.isFile) {
-                total += file.length().coerceAtLeast(0L)
+        dir.walkTopDown()
+            .onEnter { !Files.isSymbolicLink(it.toPath()) }
+            .forEach { file ->
+                if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    total += file.length().coerceAtLeast(0L)
+                }
             }
-        }
         return total
     }
 }

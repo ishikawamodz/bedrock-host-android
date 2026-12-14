@@ -79,4 +79,36 @@ class ConsoleRingBufferTest {
         assertEquals(4, emitted.last().size)
         assertEquals("Burst 3", emitted.last().last().text)
     }
+
+    @Test
+    fun `sequenceId stays monotonic across reset, Scripting cannot spoof lifecycle or players, and Host tag works`() {
+        val ring = ConsoleRingBuffer()
+        ring.append("[INFO] Line 1")
+        val seq1 = ring.snapshot().last().sequenceId
+
+        ring.reset()
+        ring.append("[INFO] Line after reset")
+        val seq2 = ring.snapshot().single().sequenceId
+        assertTrue("Sequence ID must keep incrementing across reset()", seq2 > seq1)
+
+        // [Scripting] containing server started or player connected must NOT spoof signals
+        ring.append("[Scripting] Server started.")
+        ring.append("[Scripting] Player connected: FakePlayer, xuid: 999999")
+        ring.append("[Scripting] Signed in to signaling service successfully")
+        ring.append("[Scripting] Accepting clients on 0.0.0.0:19132")
+        val afterScript = ring.signals.value
+        assertFalse(afterScript.serverStarted)
+        assertFalse(afterScript.acceptingClients)
+        assertFalse(afterScript.signalingSignedIn)
+        assertTrue(afterScript.connectedPlayers.isEmpty())
+        assertEquals(4, afterScript.scriptingLineCount)
+        assertTrue(ring.snapshot().drop(1).all { it.tag == ConsoleLineTag.SCRIPTING })
+
+        // Non-error [Host] -> HOST, error stream -> ERROR
+        ring.append("[Host] Launching PRoot + Box64...", isErrorStream = false)
+        ring.append("[Host] Fatal failure", isErrorStream = true)
+        val snap = ring.snapshot()
+        assertEquals(ConsoleLineTag.HOST, snap[snap.size - 2].tag)
+        assertEquals(ConsoleLineTag.ERROR, snap.last().tag)
+    }
 }

@@ -1,13 +1,11 @@
 package com.ishikawamodz.bedrockhost.ui.settings
 
 import android.content.Context
-import android.os.PowerManager
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ishikawamodz.bedrockhost.data.ServerRepository
-import com.ishikawamodz.bedrockhost.service.ServerForegroundService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -18,12 +16,15 @@ import kotlinx.coroutines.launch
 @Immutable
 data class OsSurvivalUiState(
     val completedItems: Set<String> = emptySet(),
-    val batteryUnrestricted: Boolean = false,
-    val notificationsEnabled: Boolean = true,
-)
+    val status: OsSurvivalStatus = OsSurvivalStatus(),
+) {
+    val batteryUnrestricted: Boolean get() = status.batteryUnrestricted
+    val notificationsEnabled: Boolean get() = status.notificationsEnabled
+}
 
 class OsSurvivalViewModel(
     private val serverRepository: ServerRepository,
+    private val systemChecker: (Context) -> OsSurvivalStatus = OsSurvivalChecker::check,
 ) : ViewModel() {
 
     companion object {
@@ -33,21 +34,20 @@ class OsSurvivalViewModel(
         const val ITEM_SHIZUKU = "shizuku_optional"
 
         const val ADB_PPK_COMMAND =
-            """adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent; /system/bin/device_config put activity_manager max_phantom_processes 2147483647""""
+            """adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent; /system/bin/device_config put activity_manager max_phantom_processes 2147483647; settings put global settings_enable_monitor_phantom_procs false""""
         const val SHIZUKU_PPK_COMMAND =
-            """/system/bin/device_config set_sync_disabled_for_tests persistent && /system/bin/device_config put activity_manager max_phantom_processes 2147483647"""
+            """/system/bin/device_config set_sync_disabled_for_tests persistent && /system/bin/device_config put activity_manager max_phantom_processes 2147483647 && settings put global settings_enable_monitor_phantom_procs false"""
     }
 
-    private val systemChecks = MutableStateFlow(false to true)
+    private val systemChecks = MutableStateFlow(OsSurvivalStatus())
 
     val uiState: StateFlow<OsSurvivalUiState> = combine(
         serverRepository.snapshot,
         systemChecks,
-    ) { snap, (batteryOk, notificationsOk) ->
+    ) { snap, status ->
         OsSurvivalUiState(
             completedItems = snap.osChecklistCompleted,
-            batteryUnrestricted = batteryOk,
-            notificationsEnabled = notificationsOk,
+            status = status,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -56,15 +56,8 @@ class OsSurvivalViewModel(
     )
 
     fun refreshSystemStatus(context: Context) {
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-        val notificationsEnabled = ServerForegroundService.areNotificationsEnabled(context)
-        systemChecks.value = ignoringBattery to notificationsEnabled
-        if (ignoringBattery) {
-            viewModelScope.launch {
-                serverRepository.toggleChecklistItem(ITEM_BATTERY, true)
-            }
-        }
+        val status = systemChecker(context)
+        systemChecks.value = status
     }
 
     fun toggleChecklistItem(itemId: String, completed: Boolean) {

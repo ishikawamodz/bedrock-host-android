@@ -10,12 +10,12 @@ import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
-import com.ishikawamodz.bedrockhost.data.HostStoreSnapshot
 import com.ishikawamodz.bedrockhost.data.ServerRepository
 import com.ishikawamodz.bedrockhost.data.ServerSettings
 import com.ishikawamodz.bedrockhost.network.ActiveNetworkInfo
 import com.ishikawamodz.bedrockhost.network.ActiveNetworkTransport
 import com.ishikawamodz.bedrockhost.network.LanIpDriftResult
+import com.ishikawamodz.bedrockhost.network.NetherNetConfigValidator
 import com.ishikawamodz.bedrockhost.network.NetworkDiagnosticsManager
 import com.ishikawamodz.bedrockhost.network.PlayitStatus
 import com.ishikawamodz.bedrockhost.network.PlayitTunnelManager
@@ -30,17 +30,21 @@ import com.ishikawamodz.bedrockhost.service.WatchdogDecision
 import com.ishikawamodz.bedrockhost.telemetry.HardwareTelemetrySnapshot
 import com.ishikawamodz.bedrockhost.telemetry.VisibilityGatedTelemetrySource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 
 fun formatServerSubtitle(
     serverVersion: String?,
@@ -53,6 +57,32 @@ fun formatServerSubtitle(
         else -> "No BDS installed"
     }
     return "$versionPart • $presetDisplayName"
+}
+
+internal fun formatHostWithPort(rawHost: String, defaultPort: Int): String {
+    val trimmed = rawHost.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.startsWith("[")) {
+        val closeBracket = trimmed.indexOf(']')
+        if (closeBracket > 0) {
+            val after = trimmed.substring(closeBracket + 1)
+            if (after.startsWith(":") && after.drop(1).toIntOrNull() in 1..65535) {
+                return trimmed
+            }
+            return "$trimmed:$defaultPort"
+        }
+    }
+    if (NetherNetConfigValidator.isNumericIpv6(trimmed)) {
+        return "[$trimmed]:$defaultPort"
+    }
+    val colonCount = trimmed.count { it == ':' }
+    if (colonCount == 1) {
+        val portPart = trimmed.substringAfter(':')
+        if (portPart.toIntOrNull() in 1..65535) {
+            return trimmed
+        }
+    }
+    return "$trimmed:$defaultPort"
 }
 
 enum class DashboardStatusKind(val label: String) {
@@ -77,6 +107,10 @@ data class DashboardUiState(
     val diagnostics: RuntimeDiagnostics? = null,
     val selfCheckResult: SelfCheckResult? = null,
     val isSelfChecking: Boolean = false,
+    val persistedSelfCheckSucceeded: Boolean? = null,
+    val persistedSelfCheckDegradedNoSeccomp: Boolean = false,
+    val persistedSelfCheckOutput: String? = null,
+    val persistedBox64Version: String? = null,
     val playitStatus: PlayitStatus = PlayitStatus(),
     val lanIpv4: String? = null,
     val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
@@ -111,7 +145,9 @@ data class DashboardUiState(
             if (!activeSameServer && runtimeState.isRunningOrStarting) {
                 return DashboardStatusKind.STOPPED
             }
-            val degradedSeccomp = (diagnostics?.isDegradedNoSeccomp == true) || serverSettings.forceNoSeccomp
+            val degradedSeccomp = (diagnostics?.isDegradedNoSeccomp == true) ||
+                persistedSelfCheckDegradedNoSeccomp ||
+                serverSettings.forceNoSeccomp
             return when (runtimeState.serverState) {
                 ServerState.Stopped -> DashboardStatusKind.STOPPED
                 is ServerState.Preparing -> DashboardStatusKind.PREPARING
@@ -130,20 +166,32 @@ data class DashboardUiState(
             }
         }
 
+    val isCopyableAddress: Boolean
+        get() {
+            val server = selectedServer ?: return false
+            return when (server.networkMode) {
+                NetworkMode.LAN_ONLY -> !lanIpv4.isNullOrBlank()
+                NetworkMode.PORT_FORWARD -> serverSettings.publicAddressOverride.isNotBlank() ||
+                    !lanIpv4.isNullOrBlank()
+                NetworkMode.PLAYIT -> true
+            }
+        }
+
     val activeAddress: String
         get() {
             val server = selectedServer ?: return "—"
             return when (server.networkMode) {
                 NetworkMode.LAN_ONLY -> {
-                    val host = lanIpv4 ?: "Connect Wi-Fi"
+                    val host = lanIpv4?.takeIf { it.isNotBlank() } ?: return "Not connected"
                     "$host:${server.ipv4Port}"
                 }
                 NetworkMode.PORT_FORWARD -> {
                     val publicIp = serverSettings.publicAddressOverride.trim()
                     if (publicIp.isNotEmpty()) {
-                        "$publicIp:${server.ipv4Port}"
+                        formatHostWithPort(publicIp, server.ipv4Port)
                     } else {
-                        "${lanIpv4 ?: "0.0.0.0"}:${server.ipv4Port}"
+                        val host = lanIpv4?.takeIf { it.isNotBlank() } ?: return "Not connected"
+                        "$host:${server.ipv4Port}"
                     }
                 }
                 NetworkMode.PLAYIT -> {
@@ -163,6 +211,7 @@ data class DashboardUiState(
             return when (server.networkMode) {
                 NetworkMode.LAN_ONLY -> when {
                     activeNetwork.isWifiLanCapable -> "LAN IPv4 Address"
+                    activeNetwork.isVpn -> "Device IPv4 (VPN — LAN needs Wi-Fi)"
                     activeNetwork.isCellular -> "Device IPv4 (Cellular — LAN needs Wi-Fi)"
                     activeNetwork.isCgnatIpv4 -> "Device IPv4 (CGNAT — LAN needs Wi-Fi)"
                     activeNetwork.transport == ActiveNetworkTransport.NONE -> "LAN IPv4 (Connect Wi-Fi)"
@@ -171,6 +220,7 @@ data class DashboardUiState(
                 NetworkMode.PORT_FORWARD -> when {
                     serverSettings.publicAddressOverride.isNotBlank() -> "Public Address (Port Forward)"
                     activeNetwork.isWifiLanCapable -> "LAN IPv4 • Port Forward ${server.ipv4Port}"
+                    activeNetwork.isVpn -> "VPN IPv4 • Port Forward needs Wi-Fi"
                     activeNetwork.isCellular -> "Cellular IPv4 • Port Forward needs Wi-Fi"
                     activeNetwork.isCgnatIpv4 -> "CGNAT IPv4 • Port Forward needs Wi-Fi"
                     else -> "Device IPv4 • Port Forward ${server.ipv4Port}"
@@ -187,6 +237,7 @@ data class DashboardUiState(
 private data class ProbeStateHolder(
     val isRuntimeReady: Boolean = false,
     val bdsBinaryInstalled: Boolean = false,
+    val bdsCheckedForServerId: String? = null,
     val diagnostics: RuntimeDiagnostics? = null,
     val selfCheckResult: SelfCheckResult? = null,
     val isSelfChecking: Boolean = false,
@@ -217,6 +268,8 @@ class DashboardViewModel(
     private val messages = Channel<String>(Channel.BUFFERED)
     val messageEvents: Flow<String> = messages.receiveAsFlow()
 
+    private var refreshJob: Job? = null
+
     private val baseDataFlow = combine(
         serverRepository.snapshot,
         serverManager.runtimeState,
@@ -236,16 +289,24 @@ class DashboardViewModel(
         } else {
             ServerSettings()
         }
+        val bdsInstalledForSelected = selected != null &&
+            selected.id == probe.bdsCheckedForServerId &&
+            probe.bdsBinaryInstalled
+        val ready = probe.isRuntimeReady || installState is RuntimeInstallState.Ready
         DashboardUiState(
             selectedServer = selected,
             serverSettings = settings,
             runtimeState = runtimeState,
             runtimeInstallState = installState,
-            isRuntimeReady = probe.isRuntimeReady || installState is RuntimeInstallState.Ready,
-            bdsBinaryInstalled = probe.bdsBinaryInstalled,
+            isRuntimeReady = ready,
+            bdsBinaryInstalled = bdsInstalledForSelected,
             diagnostics = probe.diagnostics,
             selfCheckResult = probe.selfCheckResult,
             isSelfChecking = probe.isSelfChecking,
+            persistedSelfCheckSucceeded = if (ready) storeSnap.lastSelfCheckSucceeded else null,
+            persistedSelfCheckDegradedNoSeccomp = if (ready) storeSnap.lastSelfCheckDegradedNoSeccomp else false,
+            persistedSelfCheckOutput = if (ready) storeSnap.lastSelfCheckOutput else null,
+            persistedBox64Version = if (ready) storeSnap.lastBox64Version else null,
             playitStatus = playitStatus,
             lanIpv4 = probe.lanIpv4,
             activeNetwork = probe.activeNetwork,
@@ -259,7 +320,8 @@ class DashboardViewModel(
     )
 
     fun refreshEnvironment(context: Context) {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val storeSnap = serverRepository.ensureDefaultServerIfEmpty()
             val selected = storeSnap.selectedServer
             val settings = selected?.let { storeSnap.settingsFor(it.id) } ?: ServerSettings()
@@ -268,7 +330,29 @@ class DashboardViewModel(
             prootRuntimeEngine.forceNoSeccomp = settings.forceNoSeccomp
 
             val runtimeReady = runtimeProvisioner.isRuntimeReady()
-            val diagnostics = runCatching { prootRuntimeEngine.probeDiagnostics() }.getOrNull()
+            val hasPersistedSelfCheck = storeSnap.lastSelfCheckSucceeded != null ||
+                !storeSnap.lastBox64Version.isNullOrBlank() ||
+                !storeSnap.lastSelfCheckOutput.isNullOrBlank() ||
+                storeSnap.lastSelfCheckDegradedNoSeccomp
+
+            if (runtimeReady) {
+                if (hasPersistedSelfCheck) {
+                    prootRuntimeEngine.restorePersistedSelfCheck(
+                        box64Version = storeSnap.lastBox64Version,
+                        output = storeSnap.lastSelfCheckOutput,
+                        degradedNoSeccomp = storeSnap.lastSelfCheckDegradedNoSeccomp,
+                    )
+                }
+            } else {
+                if (hasPersistedSelfCheck) {
+                    serverRepository.clearSelfCheckResult()
+                }
+                prootRuntimeEngine.clearSelfCheckState()
+            }
+
+            val diagnostics = runCatching { prootRuntimeEngine.probeDiagnostics() }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
 
             val bdsReady = if (selected != null) {
                 val serverDir = serverRepository.serverDirectory(selected.id)
@@ -310,22 +394,26 @@ class DashboardViewModel(
                 null
             }
 
-            probeState.value = probeState.value.copy(
-                isRuntimeReady = runtimeReady,
-                bdsBinaryInstalled = bdsReady,
-                diagnostics = diagnostics,
-                lanIpv4 = driftResult.activeNetwork.ipv4,
-                activeNetwork = driftResult.activeNetwork,
-                lanIpDrift = showDrift,
-                notificationsEnabled = notifEnabled,
-            )
+            probeState.update {
+                it.copy(
+                    isRuntimeReady = runtimeReady,
+                    bdsBinaryInstalled = bdsReady,
+                    bdsCheckedForServerId = selected?.id,
+                    diagnostics = diagnostics,
+                    selfCheckResult = if (runtimeReady) it.selfCheckResult else null,
+                    lanIpv4 = driftResult.activeNetwork.ipv4,
+                    activeNetwork = driftResult.activeNetwork,
+                    lanIpDrift = showDrift,
+                    notificationsEnabled = notifEnabled,
+                )
+            }
         }
     }
 
     fun refreshNotificationStatus(context: Context) {
         val enabled = ServerForegroundService.areNotificationsEnabled(context)
         serverManager.setNotificationsEnabled(enabled)
-        probeState.value = probeState.value.copy(notificationsEnabled = enabled)
+        probeState.update { it.copy(notificationsEnabled = enabled) }
     }
 
     fun acknowledgeLanIpDrift() {
@@ -336,7 +424,7 @@ class DashboardViewModel(
             serverRepository.updateServerSettings(server.id) {
                 it.copy(lastKnownLanIpv4 = newIp)
             }
-            probeState.value = probeState.value.copy(lanIpDrift = null)
+            probeState.update { it.copy(lanIpDrift = null) }
         }
     }
 
@@ -359,17 +447,31 @@ class DashboardViewModel(
     }
 
     private suspend fun runSelfCheckInternal() {
-        probeState.value = probeState.value.copy(isSelfChecking = true)
+        probeState.update { it.copy(isSelfChecking = true) }
         val result = runCatching { prootRuntimeEngine.runSelfCheck() }
+            .onFailure { if (it is CancellationException) throw it }
         val runtimeReady = runtimeProvisioner.isRuntimeReady()
-        val diagnostics = result.getOrNull()?.diagnostics
-            ?: runCatching { prootRuntimeEngine.probeDiagnostics() }.getOrNull()
-        probeState.value = probeState.value.copy(
-            isSelfChecking = false,
-            isRuntimeReady = runtimeReady,
-            selfCheckResult = result.getOrNull(),
-            diagnostics = diagnostics,
-        )
+        val checkSuccess = result.getOrNull()
+        if (checkSuccess != null && runtimeReady) {
+            serverRepository.saveSelfCheckResult(
+                box64Version = checkSuccess.diagnostics.box64Version,
+                output = checkSuccess.diagnostics.selfCheckOutput,
+                succeeded = checkSuccess.succeeded,
+                degradedNoSeccomp = checkSuccess.isDegradedNoSeccomp,
+            )
+        }
+        val diagnostics = checkSuccess?.diagnostics
+            ?: runCatching { prootRuntimeEngine.probeDiagnostics() }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+        probeState.update {
+            it.copy(
+                isSelfChecking = false,
+                isRuntimeReady = runtimeReady,
+                selfCheckResult = checkSuccess,
+                diagnostics = diagnostics,
+            )
+        }
         result.onSuccess { check ->
             if (!check.succeeded) {
                 messages.trySend("Runtime self-check exited with code ${check.exitCode}")
@@ -385,8 +487,21 @@ class DashboardViewModel(
 
     fun refreshDiagnostics() {
         viewModelScope.launch {
-            val diag = runCatching { prootRuntimeEngine.probeDiagnostics() }.getOrNull()
-            probeState.value = probeState.value.copy(diagnostics = diag)
+            val runtimeReady = runtimeProvisioner.isRuntimeReady()
+            val snap = runCatching { serverRepository.snapshot.first() }.getOrNull()
+            if (runtimeReady && snap != null && prootRuntimeEngine.lastBox64Version == null) {
+                prootRuntimeEngine.restorePersistedSelfCheck(
+                    box64Version = snap.lastBox64Version,
+                    output = snap.lastSelfCheckOutput,
+                    degradedNoSeccomp = snap.lastSelfCheckDegradedNoSeccomp,
+                )
+            } else if (!runtimeReady) {
+                prootRuntimeEngine.clearSelfCheckState()
+            }
+            val diag = runCatching { prootRuntimeEngine.probeDiagnostics() }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+            probeState.update { it.copy(diagnostics = diag, isRuntimeReady = runtimeReady) }
         }
     }
 

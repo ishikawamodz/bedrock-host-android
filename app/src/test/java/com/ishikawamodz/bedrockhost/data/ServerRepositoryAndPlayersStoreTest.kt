@@ -112,4 +112,33 @@ class ServerRepositoryAndPlayersStoreTest {
         ring.append("[INFO] Player disconnected: Steve, xuid: 253547654321")
         assertFalse(ring.signals.value.connectedPlayerXuids.containsKey("Steve"))
     }
+
+    @Test
+    fun `ServerRepository persists and clears self-check metadata cleanly`() = runTest {
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = tempFolder.newFolder("servers-selfcheck"),
+            nowEpochMs = { 10_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        repo.saveSelfCheckResult(
+            box64Version = "Box64 with Dynarec v0.4.4",
+            output = "Box64 v0.4.4 OK",
+            succeeded = true,
+            degradedNoSeccomp = true,
+        )
+        val saved = repo.snapshot.first()
+        assertEquals("Box64 with Dynarec v0.4.4", saved.lastBox64Version)
+        assertEquals("Box64 v0.4.4 OK", saved.lastSelfCheckOutput)
+        assertEquals(true, saved.lastSelfCheckSucceeded)
+        assertTrue(saved.lastSelfCheckDegradedNoSeccomp)
+
+        repo.clearSelfCheckResult()
+        val cleared = repo.snapshot.first()
+        assertEquals(null, cleared.lastBox64Version)
+        assertEquals(null, cleared.lastSelfCheckOutput)
+        assertEquals(null, cleared.lastSelfCheckSucceeded)
+        assertFalse(cleared.lastSelfCheckDegradedNoSeccomp)
+    }
 }

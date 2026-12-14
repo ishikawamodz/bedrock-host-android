@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,6 +15,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import com.ishikawamodz.bedrockhost.BedrockHostApplication
 import com.ishikawamodz.bedrockhost.R
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
@@ -21,6 +23,7 @@ import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.runtime.AndroidDnsServerProvider
 import com.ishikawamodz.bedrockhost.runtime.AndroidPosixOps
+import com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions
 import com.ishikawamodz.bedrockhost.runtime.BedrockVanillaAdapter
 import com.ishikawamodz.bedrockhost.runtime.ProotRuntimeEngine
 import com.ishikawamodz.bedrockhost.ui.MainActivity
@@ -29,8 +32,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Foreground host service supervising the active Bedrock Dedicated Server process.
@@ -147,13 +153,15 @@ class ServerForegroundService : Service() {
     private data class StartIntentPayload(
         val instance: ServerInstance,
         val serverDir: String,
-        val options: com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions,
+        val options: BedrockLaunchOptions,
         val link2SymlinkEnabled: Boolean,
         val forceNoSeccomp: Boolean,
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
+    private var startOrRestartJob: Job? = null
+    private var isTransitioningStartOrRestart: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var activeServerManager: ServerManager? = null
@@ -176,72 +184,175 @@ class ServerForegroundService : Service() {
 
         // Always promote immediately to foreground to satisfy Android 8+/14+ FGS timing.
         val label = intent?.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() }
+            ?: manager.runtimeState.value.activeServer?.name
             ?: activeServerTitle.ifBlank { getString(R.string.app_name) }
-        val port = intent?.getIntExtra(EXTRA_IPV4_PORT, activePort) ?: activePort
+        val port = intent?.getIntExtra(EXTRA_IPV4_PORT, activePort)
+            ?: manager.runtimeState.value.activeServer?.ipv4Port
+            ?: activePort
+        val initialStatusText = when {
+            action == ACTION_STOP -> getString(R.string.notification_status_stopping)
+            action == ACTION_START && (isTransitioningStartOrRestart || manager.runtimeState.value.isRunningOrStarting) ->
+                statusTextForState(manager.runtimeState.value.serverState, port)
+            else -> getString(R.string.notification_status_starting)
+        }
         promoteToForeground(
             buildHostingNotification(
                 serverName = label,
-                statusText = getString(R.string.notification_status_starting),
+                statusText = initialStatusText,
                 port = port,
                 startedAtMs = startedEpochMs,
             ),
         )
 
         when (action) {
-            ACTION_START,
-            ACTION_RESTART,
-            -> {
+            ACTION_START -> {
+                if (isTransitioningStartOrRestart || manager.runtimeState.value.isRunningOrStarting) {
+                    return START_NOT_STICKY
+                }
                 val payload = parseStartPayload(intent, port)
                 if (payload == null) {
-                    if (!manager.runtimeState.value.isRunningOrStarting) {
+                    stopGracefullyAndRelease()
+                    return START_NOT_STICKY
+                }
+                launchStartOrRestart(manager, payload, isRestart = false)
+            }
+
+            ACTION_RESTART -> {
+                val payload = parseStartPayload(intent, port)
+                if (payload == null) {
+                    if (!isTransitioningStartOrRestart && !manager.runtimeState.value.isRunningOrStarting) {
                         stopGracefullyAndRelease()
                     }
                     return START_NOT_STICKY
                 }
-                val isRestart = action == ACTION_RESTART
-                startedEpochMs = System.currentTimeMillis()
-                activeServerTitle = payload.instance.name
-                activePort = payload.instance.ipv4Port
-
-                (application as? com.ishikawamodz.bedrockhost.BedrockHostApplication)
-                    ?.appContainer
-                    ?.prootRuntimeEngine
-                    ?.apply {
-                        enableLink2Symlink = payload.link2SymlinkEnabled
-                        forceNoSeccomp = payload.forceNoSeccomp
-                    }
-
-                acquireHostingLocks()
-                observeManagerState(manager)
-                serviceScope.launch {
-                    if (isRestart && manager.runtimeState.value.isRunningOrStarting) {
-                        manager.stopServer()
-                    }
-                    val result = manager.startServer(
-                        instance = payload.instance,
-                        serverDirectoryPath = payload.serverDir,
-                        options = payload.options,
-                    )
-                    if (result.isFailure) {
-                        stopGracefullyAndRelease()
-                    }
-                }
+                startOrRestartJob?.cancel()
+                startOrRestartJob = null
+                stateObserverJob?.cancel()
+                stateObserverJob = null
+                launchStartOrRestart(manager, payload, isRestart = true)
             }
 
             ACTION_STOP -> {
+                startOrRestartJob?.cancel()
+                startOrRestartJob = null
+                stateObserverJob?.cancel()
+                stateObserverJob = null
+                isTransitioningStartOrRestart = false
                 serviceScope.launch {
                     manager.stopServer()
+                    val playit = (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager
+                    if (playit != null && playit.status.value.running) {
+                        playit.stop()
+                    }
                     stopGracefullyAndRelease()
                 }
             }
 
             else -> {
-                if (!manager.runtimeState.value.isRunningOrStarting) {
+                if (!isTransitioningStartOrRestart && !manager.runtimeState.value.isRunningOrStarting) {
                     stopGracefullyAndRelease()
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun launchStartOrRestart(
+        manager: ServerManager,
+        payload: StartIntentPayload,
+        isRestart: Boolean,
+    ) {
+        startedEpochMs = System.currentTimeMillis()
+        activeServerTitle = payload.instance.name
+        activePort = payload.instance.ipv4Port
+        acquireHostingLocks()
+
+        startOrRestartJob = serviceScope.launch {
+            isTransitioningStartOrRestart = true
+            var startSucceeded = false
+            try {
+                val appContainer = (application as? BedrockHostApplication)?.appContainer
+                val snap = if (appContainer != null) {
+                    try {
+                        appContainer.serverRepository.snapshot.first()
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val resolvedInstance = snap?.servers?.firstOrNull { it.id == payload.instance.id }
+                    ?: payload.instance
+
+                activeServerTitle = resolvedInstance.name
+                activePort = resolvedInstance.ipv4Port
+
+                if (appContainer != null) {
+                    appContainer.prootRuntimeEngine.enableLink2Symlink = payload.link2SymlinkEnabled
+                    appContainer.prootRuntimeEngine.forceNoSeccomp = payload.forceNoSeccomp
+                    val runtimeReady = try {
+                        withContext(Dispatchers.IO) {
+                            appContainer.runtimeProvisioner.isRuntimeReady()
+                        }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (snap != null && snap.lastSelfCheckSucceeded != null && runtimeReady) {
+                        appContainer.prootRuntimeEngine.restorePersistedSelfCheck(
+                            box64Version = snap.lastBox64Version,
+                            output = snap.lastSelfCheckOutput,
+                            degradedNoSeccomp = snap.lastSelfCheckDegradedNoSeccomp,
+                        )
+                    }
+                }
+
+                if (isRestart && manager.runtimeState.value.isRunningOrStarting) {
+                    manager.stopServer()
+                }
+
+                val result = manager.startServer(
+                    instance = resolvedInstance,
+                    serverDirectoryPath = payload.serverDir,
+                    options = payload.options,
+                )
+                startSucceeded = result.isSuccess
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: Throwable) {
+                startSucceeded = false
+            } finally {
+                isTransitioningStartOrRestart = false
+            }
+
+            if (startSucceeded) {
+                if (manager.runtimeState.value.isRunningOrStarting) {
+                    observeManagerState(manager)
+                } else {
+                    stopGracefullyAndRelease()
+                }
+            } else {
+                stopGracefullyAndRelease()
+            }
+        }
+    }
+
+    private fun statusTextForState(state: ServerState, port: Int): String = when (state) {
+        is ServerState.Preparing -> state.step
+        ServerState.Starting -> getString(R.string.notification_status_starting)
+        is ServerState.Running -> getString(
+            R.string.notification_status_running,
+            state.onlinePlayers,
+            state.maxPlayers,
+            port,
+        )
+        ServerState.Stopping -> getString(R.string.notification_status_stopping)
+        ServerState.Stopped,
+        is ServerState.Failed,
+        -> getString(R.string.notification_status_starting)
     }
 
     private fun parseStartPayload(intent: Intent, fallbackPort: Int): StartIntentPayload? {
@@ -268,7 +379,7 @@ class ServerForegroundService : Service() {
         return StartIntentPayload(
             instance = instance,
             serverDir = serverDir,
-            options = com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions(
+            options = BedrockLaunchOptions(
                 dynaCacheEnabled = dynaCacheEnabled,
                 dynarecPause = dynarecPause,
             ),
@@ -278,7 +389,16 @@ class ServerForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        startOrRestartJob?.cancel()
+        startOrRestartJob = null
         stateObserverJob?.cancel()
+        stateObserverJob = null
+        isTransitioningStartOrRestart = false
+        (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager?.let { playit ->
+            if (playit.status.value.running) {
+                playit.stopInBackground()
+            }
+        }
         releaseHostingLocks()
         serviceScope.cancel()
         super.onDestroy()
@@ -287,23 +407,31 @@ class ServerForegroundService : Service() {
     private fun observeManagerState(manager: ServerManager) {
         stateObserverJob?.cancel()
         stateObserverJob = serviceScope.launch {
+            var sawActiveState = manager.runtimeState.value.isRunningOrStarting
             manager.runtimeState.collect { runtimeState ->
                 val serverName = runtimeState.activeServer?.name ?: activeServerTitle.ifBlank {
                     getString(R.string.app_name)
                 }
                 val port = runtimeState.activeServer?.ipv4Port ?: activePort
                 when (val s = runtimeState.serverState) {
-                    is ServerState.Preparing -> updateNotification(
-                        serverName = serverName,
-                        statusText = s.step,
-                        port = port,
-                    )
-                    ServerState.Starting -> updateNotification(
-                        serverName = serverName,
-                        statusText = getString(R.string.notification_status_starting),
-                        port = port,
-                    )
+                    is ServerState.Preparing -> {
+                        sawActiveState = true
+                        updateNotification(
+                            serverName = serverName,
+                            statusText = s.step,
+                            port = port,
+                        )
+                    }
+                    ServerState.Starting -> {
+                        sawActiveState = true
+                        updateNotification(
+                            serverName = serverName,
+                            statusText = getString(R.string.notification_status_starting),
+                            port = port,
+                        )
+                    }
                     is ServerState.Running -> {
+                        sawActiveState = true
                         startedEpochMs = s.startedAtEpochMs
                         updateNotification(
                             serverName = serverName,
@@ -316,14 +444,21 @@ class ServerForegroundService : Service() {
                             port = port,
                         )
                     }
-                    ServerState.Stopping -> updateNotification(
-                        serverName = serverName,
-                        statusText = getString(R.string.notification_status_stopping),
-                        port = port,
-                    )
+                    ServerState.Stopping -> {
+                        sawActiveState = true
+                        updateNotification(
+                            serverName = serverName,
+                            statusText = getString(R.string.notification_status_stopping),
+                            port = port,
+                        )
+                    }
                     ServerState.Stopped,
                     is ServerState.Failed,
-                    -> stopGracefullyAndRelease()
+                    -> {
+                        if (!isTransitioningStartOrRestart && sawActiveState) {
+                            stopGracefullyAndRelease()
+                        }
+                    }
                 }
             }
         }
@@ -352,10 +487,12 @@ class ServerForegroundService : Service() {
 
     private fun updateNotification(serverName: String, statusText: String, port: Int) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        nm.notify(
-            NOTIFICATION_ID,
-            buildHostingNotification(serverName, statusText, port, startedEpochMs),
-        )
+        runCatching {
+            nm.notify(
+                NOTIFICATION_ID,
+                buildHostingNotification(serverName, statusText, port, startedEpochMs),
+            )
+        }
     }
 
     private fun buildHostingNotification(
@@ -375,7 +512,7 @@ class ServerForegroundService : Service() {
         )
 
         val stopIntent = createStopIntent(this)
-        val stopPendingIntent = PendingIntent.getService(
+        val stopPendingIntent = PendingIntent.getForegroundService(
             this,
             1,
             stopIntent,
@@ -411,13 +548,14 @@ class ServerForegroundService : Service() {
         nm.createNotificationChannel(channel)
     }
 
+    @SuppressLint("WakelockTimeout")
     private fun acquireHostingLocks() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bedrockhost:server_wakelock")
                 ?.apply {
                     setReferenceCounted(false)
-                    acquire(12L * 60L * 60L * 1000L)
+                    acquire()
                 }
         }
         if (wifiLock == null) {
@@ -452,7 +590,7 @@ class ServerForegroundService : Service() {
     }
 
     private fun getOrCreateServerManager(): ServerManager {
-        (application as? com.ishikawamodz.bedrockhost.BedrockHostApplication)
+        (application as? BedrockHostApplication)
             ?.appContainer
             ?.serverManager
             ?.let { return it }

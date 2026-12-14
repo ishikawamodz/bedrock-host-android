@@ -341,6 +341,22 @@ object BedrockIcons {
         }
     }
 
+    val Search: ImageVector by lazy {
+        vector("Search") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(11f, 4f)
+                arcTo(7f, 7f, 0f, true, true, 10.99f, 4f)
+                moveTo(16.2f, 16.2f)
+                lineTo(20f, 20f)
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

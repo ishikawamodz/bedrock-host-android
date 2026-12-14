@@ -18,6 +18,7 @@ enum class ActiveNetworkTransport {
     WIFI,
     CELLULAR,
     ETHERNET,
+    VPN,
     OTHER,
     NONE,
 }
@@ -28,6 +29,7 @@ data class ActiveNetworkInfo(
 ) {
     val isWifi: Boolean get() = transport == ActiveNetworkTransport.WIFI
     val isCellular: Boolean get() = transport == ActiveNetworkTransport.CELLULAR
+    val isVpn: Boolean get() = transport == ActiveNetworkTransport.VPN
     val isCgnatIpv4: Boolean get() = ipv4 != null && NetworkAddressClassifier.isCgnatIpv4(ipv4)
     val isWifiLanCapable: Boolean get() = isWifi && !isCgnatIpv4 && !ipv4.isNullOrBlank()
 }
@@ -73,6 +75,9 @@ object NetworkAddressClassifier {
             } else {
                 "Active Device IPv4 (Ethernet)" to null
             }
+
+            ActiveNetworkTransport.VPN -> "Active Device IPv4 (VPN)" to
+                "VPN tunnel active. LAN Only & Port Forward require direct Wi-Fi LAN without VPN routing; disable VPN or use Playit.gg."
 
             ActiveNetworkTransport.OTHER -> if (info.isCgnatIpv4) {
                 "Active Device IPv4 (Cellular)" to
@@ -123,6 +128,7 @@ class AndroidLocalNetworkProvider(
         val ipv4 = preferred?.hostAddress?.takeIf { NetherNetConfigValidator.isNumericIpv4(it) }
         val transport = when {
             caps == null && ipv4 == null -> ActiveNetworkTransport.NONE
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> ActiveNetworkTransport.VPN
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> ActiveNetworkTransport.WIFI
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> ActiveNetworkTransport.CELLULAR
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> ActiveNetworkTransport.ETHERNET

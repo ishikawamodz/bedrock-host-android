@@ -275,4 +275,100 @@ class BdsVersionManagerTest {
             assertTrue(res.exceptionOrNull() is ArchiveSecurityException)
             assertEquals("server-name=Safe\n", File(serverDir, "server.properties").readText())
         }
+
+    @Test
+    fun `installOrUpgrade fails closed before modifying serverDir when bedrock_server is missing, preserves dev packs and merges stock subpacks, and syncs fresh ports`() =
+        runTest {
+            // 1. Missing bedrock_server fails before backing up or modifying existing serverDir
+            val existingDir = tempFolder.newFolder("srv-existing")
+            val worldsDb = File(existingDir, "worlds/World1/db").apply { mkdirs() }
+            File(worldsDb, "CURRENT").writeText("KEEP")
+            File(existingDir, "bedrock_server").writeText("old-binary")
+            File(existingDir, "server.properties").writeText("server-name=Existing\n")
+            File(existingDir, "development_behavior_packs/dev_bp").apply { mkdirs() }
+            File(existingDir, "development_behavior_packs/dev_bp/manifest.json").writeText("dev-bp")
+            File(existingDir, "development_resource_packs/dev_rp").apply { mkdirs() }
+            File(existingDir, "development_resource_packs/dev_rp/manifest.json").writeText("dev-rp")
+            File(existingDir, "behavior_packs/vanilla").apply { mkdirs() }
+            File(existingDir, "behavior_packs/vanilla/manifest.json").writeText("old-vanilla")
+            File(existingDir, "behavior_packs/custom_bp").apply { mkdirs() }
+            File(existingDir, "behavior_packs/custom_bp/manifest.json").writeText("keep-custom")
+            File(existingDir, "valid_known_packs.json").writeText("[{\"pack\":\"ok\"}]")
+
+            val badZip = buildZip(
+                tempFolder.newFile("bad-missing-bin.zip"),
+                listOf("definitions/item.json" to "{}".toByteArray()),
+            )
+            var currentZip = badZip
+            val manager = BdsVersionManager(
+                httpClient = object : BdsHttpClient {
+                    override suspend fun fetchText(url: String) = ""
+                    override suspend fun downloadToFile(
+                        url: String,
+                        destinationFile: File,
+                        onProgress: ((Long, Long?) -> Unit)?,
+                    ) {
+                        currentZip.copyTo(destinationFile, overwrite = true)
+                    }
+                },
+                posixOps = JvmPosixOps(),
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            val badRes = manager.installOrUpgrade(
+                downloadUrl = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.70.3.zip",
+                serverDir = existingDir,
+                box64CacheDir = tempFolder.newFolder("cache-bad"),
+            )
+            assertTrue(badRes.isFailure)
+            assertEquals("old-binary", File(existingDir, "bedrock_server").readText())
+            assertFalse(File(existingDir, "backups").exists())
+
+            // 2. Valid upgrade preserves development packs + custom_bp while updating stock vanilla subpack
+            val goodZip = buildZip(
+                tempFolder.newFile("good-subpacks.zip"),
+                listOf(
+                    "bedrock_server" to "new-bin".toByteArray(),
+                    "behavior_packs/vanilla/manifest.json" to "new-vanilla".toByteArray(),
+                ),
+            )
+            currentZip = goodZip
+            val upgradeRes = manager.installOrUpgrade(
+                downloadUrl = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.70.3.zip",
+                serverDir = existingDir,
+                box64CacheDir = tempFolder.newFolder("cache-good"),
+            )
+            assertTrue("Expected upgrade success: ${upgradeRes.exceptionOrNull()}", upgradeRes.isSuccess)
+            assertEquals("new-vanilla", File(existingDir, "behavior_packs/vanilla/manifest.json").readText())
+            assertEquals("keep-custom", File(existingDir, "behavior_packs/custom_bp/manifest.json").readText())
+            assertEquals("dev-bp", File(existingDir, "development_behavior_packs/dev_bp/manifest.json").readText())
+            assertEquals("dev-rp", File(existingDir, "development_resource_packs/dev_rp/manifest.json").readText())
+            assertEquals("[{\"pack\":\"ok\"}]", File(existingDir, "valid_known_packs.json").readText())
+
+            // 3. Fresh install syncs server-name, server-port, server-portv6 into server.properties
+            val freshDir = tempFolder.newFolder("srv-fresh")
+            val freshZip = buildZip(
+                tempFolder.newFile("fresh-bds.zip"),
+                listOf(
+                    "bedrock_server" to "fresh-bin".toByteArray(),
+                    "server.properties" to "server-name=Dedicated Server\nserver-port=19132\nserver-portv6=19133\n".toByteArray(),
+                ),
+            )
+            currentZip = freshZip
+            val freshRes = manager.installOrUpgrade(
+                downloadUrl = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-1.26.70.3.zip",
+                serverDir = freshDir,
+                box64CacheDir = tempFolder.newFolder("cache-fresh"),
+                freshInstallOverrides = mapOf(
+                    "server-name" to "Creative Hub",
+                    "server-port" to "25100",
+                    "server-portv6" to "25101",
+                ),
+            )
+            assertTrue(freshRes.isSuccess)
+            val propsDoc = ServerPropertiesStore.readFile(File(freshDir, "server.properties"))
+            assertEquals("Creative Hub", propsDoc["server-name"])
+            assertEquals("25100", propsDoc["server-port"])
+            assertEquals("25101", propsDoc["server-portv6"])
+        }
 }

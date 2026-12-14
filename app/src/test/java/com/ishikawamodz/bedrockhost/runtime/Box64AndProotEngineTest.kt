@@ -362,4 +362,144 @@ class Box64AndProotEngineTest {
             assertEquals(ServerState.Stopped, adapter.state.value)
             assertFalse(adapter.isLiveLockedPath("worlds/Bedrock level/db/CURRENT"))
         }
+
+    @Test
+    fun `ProotRuntimeEngine launch resolves exitCode eagerly without collecting outputLines, creates dev-shm, binds proc and dev-zero, verifies sha256, and skips symlinks`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("proot-m36-files")
+            val cacheDir = tempFolder.newFolder("proot-m36-cache")
+            val nativeLibDir = tempFolder.newFolder("proot-m36-libs")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            val serverDir = File(filesDir, "servers/s1").apply { mkdirs() }
+            val stdinCaptor = ByteArrayOutputStream()
+            var recordedInvocation: RecordedInvocation? = null
+
+            val engine = ProotRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                nativeLibraryDir = nativeLibDir,
+                posixOps = JvmPosixOps(),
+                processExecutor = ProcessExecutor { cmd, env, cwd ->
+                    recordedInvocation = RecordedInvocation(cmd, env, cwd)
+                    fakeProcess(
+                        pid = 1234L,
+                        stdout = "booted\n",
+                        exitCode = 7,
+                        stdinSink = stdinCaptor,
+                    )
+                },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // Rootfs sha256 marker must match pinned digest cleanly
+            engine.rootfsDir.mkdirs()
+            File(engine.rootfsDir, "usr/local/bin").mkdirs()
+            File(engine.rootfsDir, "usr/local/bin/box64").writeText("box64-stub")
+            val marker = File(engine.rootfsDir, RuntimeProvisioner.ROOTFS_MARKER_FILE_NAME)
+            marker.writeText("0".repeat(64))
+            assertFalse(engine.probeDiagnostics().rootfsInstalled)
+
+            marker.writeText(ArtifactManifest.UBUNTU_ROOTFS_ARM64.sha256)
+            assertTrue(engine.probeDiagnostics().rootfsInstalled)
+
+            // Persisted self-check restoration hydrates Box64 version & seccomp fallback
+            engine.restorePersistedSelfCheck(
+                box64Version = "Box64 with Dynarec v0.4.4",
+                output = "Box64 v0.4.4 OK",
+                degradedNoSeccomp = true,
+            )
+            val hydrated = engine.probeDiagnostics()
+            assertEquals("Box64 with Dynarec v0.4.4", hydrated.box64Version)
+            assertTrue(hydrated.isDegradedNoSeccomp)
+
+            // Symlink inside box64_cache must never be followed during computeDirectorySize
+            val outsideFile = tempFolder.newFile("outside-big.bin").apply {
+                writeBytes(ByteArray(4096) { 1 })
+            }
+            val box64Cache = engine.box64CacheDir.apply { mkdirs() }
+            File(box64Cache, "real.bin").writeBytes(ByteArray(128))
+            java.nio.file.Files.createSymbolicLink(
+                File(box64Cache, "symlink-loop.bin").toPath(),
+                outsideFile.toPath(),
+            )
+            assertEquals(128L, engine.probeDiagnostics().dynaCacheSizeBytes)
+
+            // Launch WITHOUT collecting handle.outputLines — exitCode must STILL resolve eagerly!
+            val handle = engine.launch(
+                RuntimeLaunchSpec(
+                    workingDirectory = "/server",
+                    command = listOf("/usr/local/bin/box64", "/server/bedrock_server"),
+                    bindMounts = mapOf(serverDir.absolutePath to "/server"),
+                ),
+            )
+            assertEquals(7, handle.exitCode.await())
+
+            // Verify dev/shm hygiene and /proc + /dev/zero binds before synthetic /proc overlays
+            assertTrue(File(engine.rootfsDir, "dev/shm").isDirectory)
+            val cmd = recordedInvocation!!.command
+            val procBindIndex = cmd.indexOf("/proc:/proc")
+            val devZeroIndex = cmd.indexOf("/dev/zero:/dev/zero")
+            val statOverlayIndex = cmd.indexOfFirst { it.endsWith(":/proc/stat") }
+            assertTrue("Missing -b /proc:/proc", procBindIndex > 0 && cmd[procBindIndex - 1] == "-b")
+            assertTrue("Missing -b /dev/zero:/dev/zero", devZeroIndex > 0 && cmd[devZeroIndex - 1] == "-b")
+            assertTrue("/proc:/proc must precede /proc/stat overlay", procBindIndex < statOverlayIndex)
+        }
+
+    @Test
+    fun `ProotRuntimeEngine self-check falls back to PROOT_NO_SECCOMP=1 when seccomp-ON hangs`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("proot-timeout-files")
+            val cacheDir = tempFolder.newFolder("proot-timeout-cache")
+            val nativeLibDir = tempFolder.newFolder("proot-timeout-libs")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            var attempt = 0
+            val recordedEnvs = mutableListOf<Map<String, String>>()
+            val engine = ProotRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                nativeLibraryDir = nativeLibDir,
+                posixOps = JvmPosixOps(),
+                oneshotTimeoutMs = 80L,
+                processExecutor = ProcessExecutor { _, env, _ ->
+                    attempt++
+                    recordedEnvs += env
+                    if (attempt == 1) {
+                        val released = java.util.concurrent.CountDownLatch(1)
+                        object : ManagedChildProcess {
+                            override val pid = 901L
+                            override val stdoutStream = ByteArrayInputStream(ByteArray(0))
+                            override val stderrStream = ByteArrayInputStream(ByteArray(0))
+                            override val stdinStream = ByteArrayOutputStream()
+                            override fun waitForExit(): Int {
+                                released.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                                return 137
+                            }
+                            override fun destroy() = Unit
+                            override fun destroyForcibly() {
+                                released.countDown()
+                            }
+                        }
+                    } else {
+                        fakeProcess(
+                            pid = 902L,
+                            stdout = "Box64 with Dynarec v0.4.4 built on Mar 2026\n",
+                            exitCode = 0,
+                        )
+                    }
+                },
+                ioDispatcher = Dispatchers.IO,
+            )
+            engine.rootfsDir.mkdirs()
+
+            val result = engine.runSelfCheck()
+            assertTrue(result.succeeded)
+            assertTrue(result.isDegradedNoSeccomp)
+            assertEquals(2, attempt)
+            assertFalse(recordedEnvs[0].containsKey("PROOT_NO_SECCOMP"))
+            assertEquals("1", recordedEnvs[1]["PROOT_NO_SECCOMP"])
+        }
 }

@@ -3,6 +3,7 @@ package com.ishikawamodz.bedrockhost.data
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.ishikawamodz.bedrockhost.bds.BdsVersionManager
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 
@@ -49,6 +52,10 @@ data class HostStoreSnapshot(
     val settingsByServerId: Map<String, ServerSettings> = emptyMap(),
     val sustainedPerformancePreferred: Boolean = false,
     val osChecklistCompleted: Set<String> = emptySet(),
+    val lastBox64Version: String? = null,
+    val lastSelfCheckOutput: String? = null,
+    val lastSelfCheckSucceeded: Boolean? = null,
+    val lastSelfCheckDegradedNoSeccomp: Boolean = false,
 ) {
     val selectedServer: ServerInstance?
         get() = servers.firstOrNull { it.id == selectedServerId } ?: servers.firstOrNull()
@@ -91,11 +98,19 @@ class DataStoreHostStateStore(
         }
     }
 
-    override val data: Flow<HostStoreSnapshot> = dataStore.data.map { prefs ->
-        val raw = prefs[KEY_SNAPSHOT_JSON] ?: return@map HostStoreSnapshot()
-        runCatching { JSON.decodeFromString<HostStoreSnapshot>(raw) }
-            .getOrDefault(HostStoreSnapshot())
-    }
+    override val data: Flow<HostStoreSnapshot> = dataStore.data
+        .catch { err ->
+            if (err is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw err
+            }
+        }
+        .map { prefs ->
+            val raw = prefs[KEY_SNAPSHOT_JSON] ?: return@map HostStoreSnapshot()
+            runCatching { JSON.decodeFromString<HostStoreSnapshot>(raw) }
+                .getOrDefault(HostStoreSnapshot())
+        }
 
     override suspend fun update(
         transform: (HostStoreSnapshot) -> HostStoreSnapshot,
@@ -350,6 +365,33 @@ class ServerRepository(
                 snap.osChecklistCompleted - itemId
             }
             snap.copy(osChecklistCompleted = next)
+        }
+    }
+
+    suspend fun saveSelfCheckResult(
+        box64Version: String?,
+        output: String?,
+        succeeded: Boolean,
+        degradedNoSeccomp: Boolean,
+    ) {
+        store.update { snap ->
+            snap.copy(
+                lastBox64Version = box64Version,
+                lastSelfCheckOutput = output,
+                lastSelfCheckSucceeded = succeeded,
+                lastSelfCheckDegradedNoSeccomp = degradedNoSeccomp,
+            )
+        }
+    }
+
+    suspend fun clearSelfCheckResult() {
+        store.update { snap ->
+            snap.copy(
+                lastBox64Version = null,
+                lastSelfCheckOutput = null,
+                lastSelfCheckSucceeded = null,
+                lastSelfCheckDegradedNoSeccomp = false,
+            )
         }
     }
 

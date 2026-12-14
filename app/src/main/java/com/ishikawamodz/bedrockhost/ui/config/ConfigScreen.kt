@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -218,19 +219,39 @@ private fun PropertiesEditorSection(
     onOpenVanillaSafePreview: () -> Unit,
 ) {
     var showAddPropDialog by remember { mutableStateOf(false) }
+    var filterQuery by remember { mutableStateOf("") }
+
     val entries = remember(state.document) {
-        state.document.lines.filterIsInstance<PropertyLine.Entry>()
+        val deduped = linkedMapOf<String, PropertyLine.Entry>()
+        for (line in state.document.lines) {
+            if (line is PropertyLine.Entry) {
+                deduped[line.key] = line
+            }
+        }
+        deduped.values.toList()
+    }
+    val filteredEntries = remember(entries, filterQuery) {
+        val needle = filterQuery.trim()
+        if (needle.isEmpty()) {
+            entries
+        } else {
+            entries.filter { entry ->
+                entry.key.contains(needle, ignoreCase = true) ||
+                    entry.value.contains(needle, ignoreCase = true)
+            }
+        }
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
         item(key = "vanilla-safe-card") {
             SectionCard(
                 containerColor = BedrockColors.CobaltMuted.copy(alpha = 0.25f),
                 borderColor = BedrockColors.CobaltAccent,
+                modifier = Modifier.padding(bottom = 12.dp),
             ) {
                 Text(
                     text = "Opt-In Performance Preset",
@@ -256,7 +277,7 @@ private fun PropertiesEditorSection(
         }
 
         item(key = "properties-toolbar") {
-            SectionCard {
+            SectionCard(modifier = Modifier.padding(bottom = 12.dp)) {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     ConfigEditorMode.entries.forEachIndexed { index, mode ->
                         SegmentedButton(
@@ -335,7 +356,7 @@ private fun PropertiesEditorSection(
 
         if (state.editorMode == ConfigEditorMode.RAW) {
             item(key = "raw-editor") {
-                SectionCard {
+                SectionCard(modifier = Modifier.padding(bottom = 12.dp)) {
                     OutlinedTextField(
                         value = state.rawText,
                         onValueChange = onUpdateRawText,
@@ -359,24 +380,89 @@ private fun PropertiesEditorSection(
                     }
                 }
             } else {
-                items(
-                    items = entries,
-                    key = { "prop-${it.key}" },
-                ) { entry ->
-                    SectionCard {
-                        OutlinedTextField(
-                            value = entry.value,
-                            onValueChange = { next -> onUpdateProperty(entry.key, next) },
-                            label = {
+                item(key = "props-group-header") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = if (filteredEntries.isEmpty()) {
+                            RoundedCornerShape(16.dp)
+                        } else {
+                            RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = entry.key,
-                                    style = BedrockNumericStyles.labelNumeric,
+                                    text = "Properties (${filteredEntries.size}/${entries.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                 )
-                            },
-                            textStyle = BedrockNumericStyles.bodyNumeric,
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                            }
+                            OutlinedTextField(
+                                value = filterQuery,
+                                onValueChange = { filterQuery = it },
+                                placeholder = { Text("Filter properties…") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (filteredEntries.isEmpty()) {
+                                Text(
+                                    text = "No properties match \"$filterQuery\".",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                itemsIndexed(
+                    items = filteredEntries,
+                    key = { idx, entry -> "prop-$idx-${entry.key}" },
+                ) { idx, entry ->
+                    val isLast = idx == filteredEntries.lastIndex
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = if (isLast) {
+                            RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                        } else {
+                            RoundedCornerShape(0.dp)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                            OutlinedTextField(
+                                value = entry.value,
+                                onValueChange = { next -> onUpdateProperty(entry.key, next) },
+                                label = {
+                                    Text(
+                                        text = entry.key,
+                                        style = BedrockNumericStyles.labelNumeric,
+                                    )
+                                },
+                                textStyle = BedrockNumericStyles.bodyNumeric,
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 10.dp,
+                                        bottom = if (isLast) 16.dp else 10.dp,
+                                    ),
+                            )
+                        }
                     }
                 }
             }

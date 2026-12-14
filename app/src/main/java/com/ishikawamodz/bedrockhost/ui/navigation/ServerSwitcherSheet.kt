@@ -105,6 +105,8 @@ fun ServerSwitcherContent(
                 text = "Servers",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
             )
             Button(onClick = { showCreateDialog = true }) {
                 Icon(
@@ -113,7 +115,11 @@ fun ServerSwitcherContent(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("New Server")
+                Text(
+                    text = "New Server",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
@@ -131,12 +137,9 @@ fun ServerSwitcherContent(
                 val isSelected = server.id == selectedServerId
                 val isRunning = server.id == runningServerId
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = if (isSelected) BedrockColors.GraphiteElevated else BedrockColors.GraphiteBase,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isSelected) BedrockColors.CobaltAccent else BedrockColors.GraphiteBorder,
-                    ),
+                    border = if (isSelected) BorderStroke(1.dp, BedrockColors.CobaltAccent) else null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onSelectServer(server.id) },
@@ -160,11 +163,13 @@ fun ServerSwitcherContent(
                                     text = server.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = BedrockColors.TextPrimary,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (isRunning) {
                                     StatusPill(
                                         text = "Running",
-                                        containerColor = BedrockColors.GraphiteSurface,
+                                        containerColor = BedrockColors.OnlineContainer,
                                         borderColor = BedrockColors.StatusOnline,
                                         textColor = BedrockColors.StatusOnline,
                                     )
@@ -251,12 +256,12 @@ fun ServerSwitcherContent(
                         contentColor = BedrockColors.TextPrimary,
                     ),
                 ) {
-                    Text("Delete Server")
+                    Text("Delete Server", maxLines = 1, softWrap = false)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) {
-                    Text("Cancel")
+                    Text("Cancel", maxLines = 1, softWrap = false)
                 }
             },
         )
@@ -274,7 +279,8 @@ private fun CreateServerDialog(
 
     val parsedV4 = ipv4PortText.toIntOrNull()?.takeIf { it in 1..65535 }
     val parsedV6 = ipv6PortText.toIntOrNull()?.takeIf { it in 1..65535 }
-    val valid = name.trim().isNotEmpty() && parsedV4 != null && parsedV6 != null
+    val portsEqual = parsedV4 != null && parsedV6 != null && parsedV4 == parsedV6
+    val valid = name.trim().isNotEmpty() && parsedV4 != null && parsedV6 != null && !portsEqual
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -304,7 +310,12 @@ private fun CreateServerDialog(
                     label = { Text("IPv6 Port") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    isError = parsedV6 == null,
+                    isError = parsedV6 == null || portsEqual,
+                    supportingText = if (portsEqual) {
+                        { Text("IPv4 and IPv6 ports must differ") }
+                    } else {
+                        null
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -313,18 +324,18 @@ private fun CreateServerDialog(
             Button(
                 onClick = {
                     val trimmedName = name.trim()
-                    if (trimmedName.isNotEmpty() && parsedV4 != null && parsedV6 != null) {
+                    if (trimmedName.isNotEmpty() && parsedV4 != null && parsedV6 != null && parsedV4 != parsedV6) {
                         onConfirm(trimmedName, parsedV4, parsedV6)
                     }
                 },
                 enabled = valid,
             ) {
-                Text("Create")
+                Text("Create", maxLines = 1, softWrap = false)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("Cancel", maxLines = 1, softWrap = false)
             }
         },
     )

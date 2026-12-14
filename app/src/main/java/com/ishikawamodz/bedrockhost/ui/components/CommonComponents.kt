@@ -79,16 +79,16 @@ fun StatusPill(
 fun SectionCard(
     modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.surface,
-    borderColor: Color = MaterialTheme.colorScheme.outline,
+    borderColor: Color? = null,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     verticalSpacing: Dp = 10.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
+        border = borderColor?.let { BorderStroke(1.dp, it) },
     ) {
         Column(
             modifier = Modifier
@@ -109,12 +109,12 @@ fun CopyAddressPill(
     subtitle: String?,
     onCopyClick: () -> Unit,
     modifier: Modifier = Modifier,
+    copyEnabled: Boolean = true,
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = BedrockColors.GraphiteSurface,
-        border = BorderStroke(1.dp, BedrockColors.GraphiteBorder),
     ) {
         Row(
             modifier = Modifier
@@ -140,7 +140,11 @@ fun CopyAddressPill(
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                     ),
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (copyEnabled) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -149,10 +153,13 @@ fun CopyAddressPill(
             Spacer(modifier = Modifier.width(10.dp))
             FilledTonalButton(
                 onClick = onCopyClick,
+                enabled = copyEnabled,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = BedrockColors.CobaltMuted,
                     contentColor = BedrockColors.TextPrimary,
+                    disabledContainerColor = BedrockColors.GraphiteElevated,
+                    disabledContentColor = BedrockColors.TextSecondary,
                 ),
             ) {
                 Icon(
@@ -182,14 +189,14 @@ fun CompactInlineBanner(
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(14.dp),
         color = BedrockColors.GraphiteSurface,
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -200,7 +207,7 @@ fun CompactInlineBanner(
             )
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = title,
@@ -263,6 +270,8 @@ fun ActionBanner(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
                 color = BedrockColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (onDismiss != null) {
@@ -331,6 +340,16 @@ fun formatDurationMinutes(elapsedMs: Long): String {
     val hours = totalMinutes / 60L
     val minutes = totalMinutes % 60L
     return String.format(Locale.US, "%02dh %02dm", hours, minutes)
+}
+
+fun formatUptimeCompact(elapsedMs: Long): String {
+    val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
+    if (totalSeconds < 60L) return "${totalSeconds}s"
+    val totalMinutes = totalSeconds / 60L
+    if (totalMinutes < 60L) return "${totalMinutes}m"
+    val hours = totalMinutes / 60L
+    val minutes = totalMinutes % 60L
+    return String.format(Locale.US, "%dh %02dm", hours, minutes)
 }
 
 fun formatClockTime(epochMs: Long): String {

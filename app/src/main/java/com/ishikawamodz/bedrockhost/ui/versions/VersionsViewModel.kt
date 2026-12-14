@@ -8,6 +8,7 @@ import com.ishikawamodz.bedrockhost.bds.BdsCatalog
 import com.ishikawamodz.bedrockhost.bds.BdsReleaseChannel
 import com.ishikawamodz.bedrockhost.bds.BdsReleaseInfo
 import com.ishikawamodz.bedrockhost.bds.BdsUpgradeResult
+import com.ishikawamodz.bedrockhost.bds.BdsVersion
 import com.ishikawamodz.bedrockhost.bds.BdsVersionManager
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.data.ServerRepository
@@ -18,10 +19,38 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+
+enum class BdsUpdateStatus {
+    NOT_INSTALLED,
+    UP_TO_DATE,
+    UPDATE_AVAILABLE,
+    UNKNOWN_INSTALLED,
+}
+
+fun evaluateBdsUpdateStatus(
+    installedVersion: String?,
+    officialLatestVersion: String?,
+): BdsUpdateStatus {
+    val cleanInstalled = installedVersion?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return BdsUpdateStatus.NOT_INSTALLED
+    val parsedInstalled = BdsVersion.parseOrNull(cleanInstalled)
+        ?: return BdsUpdateStatus.UNKNOWN_INSTALLED
+    val cleanLatest = officialLatestVersion?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return BdsUpdateStatus.UP_TO_DATE
+    val parsedLatest = BdsVersion.parseOrNull(cleanLatest)
+        ?: return BdsUpdateStatus.UP_TO_DATE
+    return if (parsedLatest > parsedInstalled) {
+        BdsUpdateStatus.UPDATE_AVAILABLE
+    } else {
+        BdsUpdateStatus.UP_TO_DATE
+    }
+}
 
 @Immutable
 data class BdsInstallProgressUi(
@@ -48,6 +77,7 @@ data class VersionsUiState(
     val catalogError: String? = null,
     val installProgress: BdsInstallProgressUi? = null,
     val lastUpgradeResult: BdsUpgradeResult? = null,
+    val selectedPickerVersion: String? = null,
 ) {
     val officialLatest: BdsReleaseInfo?
         get() = when (channel) {
@@ -60,9 +90,29 @@ data class VersionsUiState(
             BdsReleaseChannel.STABLE -> catalog?.stableVersions.orEmpty()
             BdsReleaseChannel.PREVIEW -> catalog?.previewVersions.orEmpty()
         }
+
+    val selectedPickerRelease: BdsReleaseInfo?
+        get() {
+            val versions = versionsForChannel
+            val explicit = selectedPickerVersion?.let { target ->
+                versions.firstOrNull { it.version == target }
+                    ?: officialLatest?.takeIf { it.version == target }
+            }
+            return explicit ?: officialLatest ?: versions.firstOrNull()
+        }
+
+    val updateStatus: BdsUpdateStatus
+        get() = evaluateBdsUpdateStatus(
+            installedVersion = installedVersion,
+            officialLatestVersion = officialLatest?.version,
+        )
+
+    val isUpdateAvailable: Boolean
+        get() = updateStatus == BdsUpdateStatus.UPDATE_AVAILABLE
 }
 
 private data class VersionsLocalState(
+    val loadedForServerId: String? = null,
     val installedVersion: String? = null,
     val channel: BdsReleaseChannel = BdsReleaseChannel.STABLE,
     val catalog: BdsCatalog? = null,
@@ -70,6 +120,7 @@ private data class VersionsLocalState(
     val catalogError: String? = null,
     val installProgress: BdsInstallProgressUi? = null,
     val lastUpgradeResult: BdsUpgradeResult? = null,
+    val selectedPickerVersion: String? = null,
 )
 
 class VersionsViewModel(
@@ -89,19 +140,26 @@ class VersionsViewModel(
         localState,
     ) { storeSnap, runtime, local ->
         val selected = storeSnap.selectedServer
+        val sameServer = selected != null && selected.id == local.loadedForServerId
         val isRunning = selected != null &&
             runtime.isRunningOrStarting &&
             runtime.activeServer?.id == selected.id
+        val resolvedInstalled = if (sameServer) {
+            local.installedVersion
+        } else {
+            selected?.serverVersion?.takeIf { it.isNotBlank() }
+        }
         VersionsUiState(
             selectedServer = selected,
-            installedVersion = local.installedVersion ?: selected?.serverVersion?.takeIf { it.isNotBlank() },
+            installedVersion = resolvedInstalled,
             isSelectedServerRunning = isRunning,
             channel = local.channel,
             catalog = local.catalog,
             isLoadingCatalog = local.isLoadingCatalog,
             catalogError = local.catalogError,
             installProgress = local.installProgress,
-            lastUpgradeResult = local.lastUpgradeResult,
+            lastUpgradeResult = if (sameServer) local.lastUpgradeResult else null,
+            selectedPickerVersion = if (sameServer) local.selectedPickerVersion else null,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -111,10 +169,27 @@ class VersionsViewModel(
 
     fun refresh(forceCatalogRefresh: Boolean = false) {
         viewModelScope.launch {
-            val selected = uiState.value.selectedServer
+            val selected = serverRepository.snapshot.first().selectedServer
             if (selected != null) {
                 val detected = serverRepository.detectInstalledBdsVersion(selected.id)
-                localState.value = localState.value.copy(installedVersion = detected)
+                localState.update { prev ->
+                    val switched = prev.loadedForServerId != selected.id
+                    prev.copy(
+                        loadedForServerId = selected.id,
+                        installedVersion = detected,
+                        lastUpgradeResult = if (switched) null else prev.lastUpgradeResult,
+                        selectedPickerVersion = if (switched) null else prev.selectedPickerVersion,
+                    )
+                }
+            } else {
+                localState.update {
+                    it.copy(
+                        loadedForServerId = null,
+                        installedVersion = null,
+                        lastUpgradeResult = null,
+                        selectedPickerVersion = null,
+                    )
+                }
             }
             if (forceCatalogRefresh || localState.value.catalog == null) {
                 loadCatalogInternal()
@@ -123,27 +198,43 @@ class VersionsViewModel(
     }
 
     fun selectChannel(channel: BdsReleaseChannel) {
-        localState.value = localState.value.copy(channel = channel)
+        localState.update {
+            if (it.channel == channel) it else it.copy(channel = channel, selectedPickerVersion = null)
+        }
+    }
+
+    fun selectPickerVersion(version: String) {
+        localState.update { it.copy(selectedPickerVersion = version) }
+    }
+
+    fun dismissLastUpgradeResult() {
+        localState.update { it.copy(lastUpgradeResult = null) }
     }
 
     private suspend fun loadCatalogInternal() {
-        localState.value = localState.value.copy(
-            isLoadingCatalog = true,
-            catalogError = null,
-        )
+        localState.update {
+            it.copy(
+                isLoadingCatalog = true,
+                catalogError = null,
+            )
+        }
         bdsVersionManager.fetchCatalog()
             .onSuccess { catalog ->
-                localState.value = localState.value.copy(
-                    catalog = catalog,
-                    isLoadingCatalog = false,
-                    catalogError = null,
-                )
+                localState.update {
+                    it.copy(
+                        catalog = catalog,
+                        isLoadingCatalog = false,
+                        catalogError = null,
+                    )
+                }
             }
             .onFailure { err ->
-                localState.value = localState.value.copy(
-                    isLoadingCatalog = false,
-                    catalogError = err.message ?: "Failed to load BDS release catalog",
-                )
+                localState.update {
+                    it.copy(
+                        isLoadingCatalog = false,
+                        catalogError = err.message ?: "Failed to load BDS release catalog",
+                    )
+                }
             }
     }
 
@@ -158,28 +249,39 @@ class VersionsViewModel(
 
         viewModelScope.launch {
             val serverDir = serverRepository.serverDirectory(server.id)
-            localState.value = localState.value.copy(
-                installProgress = BdsInstallProgressUi(
-                    version = release.version,
-                    bytesRead = 0L,
-                    totalBytes = null,
-                ),
-                lastUpgradeResult = null,
-            )
+            localState.update {
+                it.copy(
+                    loadedForServerId = server.id,
+                    installProgress = BdsInstallProgressUi(
+                        version = release.version,
+                        bytesRead = 0L,
+                        totalBytes = null,
+                    ),
+                    lastUpgradeResult = null,
+                )
+            }
 
+            val freshOverrides = mapOf(
+                "server-name" to server.name,
+                "server-port" to server.ipv4Port.toString(),
+                "server-portv6" to server.ipv6Port.toString(),
+            )
             val result = bdsVersionManager.installOrUpgrade(
                 downloadUrl = release.downloadUrl,
                 serverDir = serverDir,
                 box64CacheDir = box64CacheDir,
                 expectedVersion = release.version,
+                freshInstallOverrides = freshOverrides,
                 onProgress = { read, total ->
-                    localState.value = localState.value.copy(
-                        installProgress = BdsInstallProgressUi(
-                            version = release.version,
-                            bytesRead = read,
-                            totalBytes = total,
-                        ),
-                    )
+                    localState.update {
+                        it.copy(
+                            installProgress = BdsInstallProgressUi(
+                                version = release.version,
+                                bytesRead = read,
+                                totalBytes = total,
+                            ),
+                        )
+                    }
                 },
             )
 
@@ -188,14 +290,25 @@ class VersionsViewModel(
                 serverRepository.updateServerInstance(server.id) {
                     it.copy(serverVersion = resolvedVersion)
                 }
-                localState.value = localState.value.copy(
-                    installedVersion = resolvedVersion,
-                    installProgress = null,
-                    lastUpgradeResult = upgradeRes,
-                )
+                localState.update { prev ->
+                    prev.copy(
+                        loadedForServerId = if (prev.loadedForServerId == null) server.id else prev.loadedForServerId,
+                        installedVersion = if (prev.loadedForServerId == null || prev.loadedForServerId == server.id) {
+                            resolvedVersion
+                        } else {
+                            prev.installedVersion
+                        },
+                        installProgress = null,
+                        lastUpgradeResult = if (prev.loadedForServerId == null || prev.loadedForServerId == server.id) {
+                            upgradeRes
+                        } else {
+                            prev.lastUpgradeResult
+                        },
+                    )
+                }
                 messages.trySend("BDS $resolvedVersion ready in ${server.name}")
             }.onFailure { err ->
-                localState.value = localState.value.copy(installProgress = null)
+                localState.update { it.copy(installProgress = null) }
                 messages.trySend(err.message ?: "BDS install failed")
             }
         }

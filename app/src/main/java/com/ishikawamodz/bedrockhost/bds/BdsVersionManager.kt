@@ -6,6 +6,8 @@ import com.ishikawamodz.bedrockhost.runtime.ArtifactManifest
 import com.ishikawamodz.bedrockhost.runtime.PosixOps
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -86,7 +88,7 @@ class OkHttpBdsHttpClient(
     ) = withContext(ioDispatcher) {
         val httpsUrl = ArtifactManifest.requireHttpsUrl(url)
         executeWithHttp1Fallback(httpsUrl) { client ->
-            val call = client.newCall(buildRequest(httpsUrl))
+            val call = client.newCall(buildDownloadRequest(httpsUrl))
             try {
                 call.execute().use { response ->
                     if (!response.isSuccessful) {
@@ -124,6 +126,15 @@ class OkHttpBdsHttpClient(
             .url(httpsUrl)
             .header("User-Agent", CUSTOM_USER_AGENT)
             .header("Accept-Language", ACCEPT_LANGUAGE)
+            .build()
+    }
+
+    internal fun buildDownloadRequest(httpsUrl: String): Request {
+        return Request.Builder()
+            .url(httpsUrl)
+            .header("User-Agent", CUSTOM_USER_AGENT)
+            .header("Accept-Language", ACCEPT_LANGUAGE)
+            .header("Accept-Encoding", "identity")
             .build()
     }
 
@@ -216,59 +227,90 @@ class BdsVersionManager(
             "permissions.json",
             "behavior_packs",
             "resource_packs",
+            "development_behavior_packs",
+            "development_resource_packs",
+            "development_skin_packs",
+            "valid_known_packs.json",
+            "dedicated_server_config.json",
             "backups",
         )
+
+        private val PACK_CONTAINER_ENTRIES = setOf(
+            "behavior_packs",
+            "resource_packs",
+        )
+
+        private val STOCK_PACK_PREFIXES = listOf(
+            "vanilla",
+            "chemistry",
+            "experimental_",
+            "editor",
+            "test_vanilla",
+        )
+
+        private fun isStockSubPack(name: String): Boolean {
+            val lower = name.lowercase(Locale.US)
+            return STOCK_PACK_PREFIXES.any { lower.startsWith(it) }
+        }
 
         private val JSON = Json { ignoreUnknownKeys = true }
     }
 
     suspend fun fetchCatalog(): Result<BdsCatalog> = withContext(ioDispatcher) {
-        val mojangResult = runCatching {
-            parseMojangLinks(httpClient.fetchText(MOJANG_LINKS_URL))
-        }.onFailure { if (it is CancellationException) throw it }
+        coroutineScope {
+            val mojangDeferred = async {
+                runCatching {
+                    parseMojangLinks(httpClient.fetchText(MOJANG_LINKS_URL))
+                }.onFailure { if (it is CancellationException) throw it }
+            }
+            val ossDeferred = async {
+                runCatching {
+                    parseBedrockOssVersions(httpClient.fetchText(BEDROCK_OSS_VERSIONS_URL))
+                }.onFailure { if (it is CancellationException) throw it }
+            }
 
-        val ossResult = runCatching {
-            parseBedrockOssVersions(httpClient.fetchText(BEDROCK_OSS_VERSIONS_URL))
-        }.onFailure { if (it is CancellationException) throw it }
+            val mojangResult = mojangDeferred.await()
+            val ossResult = ossDeferred.await()
 
-        if (mojangResult.isFailure && ossResult.isFailure) {
-            return@withContext Result.failure(
-                mojangResult.exceptionOrNull()
-                    ?: ossResult.exceptionOrNull()
-                    ?: IOException("Failed to fetch BDS catalog"),
+            if (mojangResult.isFailure && ossResult.isFailure) {
+                return@coroutineScope Result.failure(
+                    mojangResult.exceptionOrNull()
+                        ?: ossResult.exceptionOrNull()
+                        ?: IOException("Failed to fetch BDS catalog"),
+                )
+            }
+
+            val mojangPair = mojangResult.getOrNull()
+            val ossCatalog = ossResult.getOrNull()
+            val cdnRoot = ossCatalog?.cdnRoot ?: DEFAULT_CDN_ROOT
+
+            val stableMap = linkedMapOf<String, BdsReleaseInfo>()
+            ossCatalog?.stableVersions?.forEach { stableMap[it.version] = it }
+            mojangPair?.first?.let { stableMap[it.version] = it }
+
+            val previewMap = linkedMapOf<String, BdsReleaseInfo>()
+            ossCatalog?.previewVersions?.forEach { previewMap[it.version] = it }
+            mojangPair?.second?.let { previewMap[it.version] = it }
+
+            val sortedStable = stableMap.values.sortedWith(
+                compareByDescending<BdsReleaseInfo> { BdsVersion.parseOrNull(it.version) }
+                    .thenByDescending { it.version },
+            )
+            val sortedPreview = previewMap.values.sortedWith(
+                compareByDescending<BdsReleaseInfo> { BdsVersion.parseOrNull(it.version) }
+                    .thenByDescending { it.version },
+            )
+
+            Result.success(
+                BdsCatalog(
+                    cdnRoot = cdnRoot,
+                    latestStable = mojangPair?.first ?: ossCatalog?.latestStable ?: sortedStable.firstOrNull(),
+                    latestPreview = mojangPair?.second ?: ossCatalog?.latestPreview ?: sortedPreview.firstOrNull(),
+                    stableVersions = sortedStable,
+                    previewVersions = sortedPreview,
+                ),
             )
         }
-
-        val mojangPair = mojangResult.getOrNull()
-        val ossCatalog = ossResult.getOrNull()
-        val cdnRoot = ossCatalog?.cdnRoot ?: DEFAULT_CDN_ROOT
-
-        val stableMap = linkedMapOf<String, BdsReleaseInfo>()
-        ossCatalog?.stableVersions?.forEach { stableMap[it.version] = it }
-        mojangPair?.first?.let { stableMap[it.version] = it }
-
-        val previewMap = linkedMapOf<String, BdsReleaseInfo>()
-        ossCatalog?.previewVersions?.forEach { previewMap[it.version] = it }
-        mojangPair?.second?.let { previewMap[it.version] = it }
-
-        val sortedStable = stableMap.values.sortedWith(
-            compareByDescending<BdsReleaseInfo> { BdsVersion.parseOrNull(it.version) }
-                .thenByDescending { it.version },
-        )
-        val sortedPreview = previewMap.values.sortedWith(
-            compareByDescending<BdsReleaseInfo> { BdsVersion.parseOrNull(it.version) }
-                .thenByDescending { it.version },
-        )
-
-        Result.success(
-            BdsCatalog(
-                cdnRoot = cdnRoot,
-                latestStable = mojangPair?.first ?: ossCatalog?.latestStable ?: sortedStable.firstOrNull(),
-                latestPreview = mojangPair?.second ?: ossCatalog?.latestPreview ?: sortedPreview.firstOrNull(),
-                stableVersions = sortedStable,
-                previewVersions = sortedPreview,
-            ),
-        )
     }
 
     internal fun parseMojangLinks(jsonText: String): Pair<BdsReleaseInfo?, BdsReleaseInfo?> {
@@ -356,6 +398,7 @@ class BdsVersionManager(
         serverDir: File,
         box64CacheDir: File,
         expectedVersion: String? = null,
+        freshInstallOverrides: Map<String, String> = emptyMap(),
         onProgress: ((bytesRead: Long, totalBytes: Long?) -> Unit)? = null,
     ): Result<BdsUpgradeResult> = withContext(ioDispatcher) {
         val httpsUrl = ArtifactManifest.requireHttpsUrl(downloadUrl)
@@ -374,11 +417,24 @@ class BdsVersionManager(
                 posixOps = posixOps,
             )
 
+            // Fail closed BEFORE touching serverDir or backups if the archive lacks bedrock_server.
+            check(File(stagingExtract, "bedrock_server").isFile) {
+                "BDS archive is missing bedrock_server binary"
+            }
+
+            val propsFile = File(serverDir, "server.properties")
+            val hadPropertiesBefore = propsFile.isFile
             val backupZip = createWorldsPreUpgradeBackupIfNeeded(serverDir)
             val preserved = applyUpgradePreservingUserData(
                 stagingDir = stagingExtract,
                 serverDir = serverDir,
             )
+
+            if (!hadPropertiesBefore && freshInstallOverrides.isNotEmpty()) {
+                val baseDoc = ServerPropertiesStore.readFile(propsFile)
+                val syncedDoc = baseDoc.withProperties(freshInstallOverrides)
+                ServerPropertiesStore.writeAtomic(propsFile, syncedDoc)
+            }
 
             val bedrockBinary = File(serverDir, "bedrock_server")
             if (bedrockBinary.isFile) {
@@ -496,13 +552,33 @@ class BdsVersionManager(
         stagingDir.listFiles()?.forEach { stagedChild ->
             val name = stagedChild.name
             val destChild = File(canonicalServer, name)
+            if (name in PACK_CONTAINER_ENTRIES && destChild.exists()) {
+                mergeStockPackContainer(stagedChild, destChild)
+                return@forEach
+            }
             if (name in PRESERVED_ROOT_ENTRIES && destChild.exists()) {
-                // Strictly preserve user worlds, config, keys, properties, allowlist, permissions, packs, backups.
+                // Strictly preserve user worlds, config, keys, properties, allowlist, permissions, dev packs, backups.
                 return@forEach
             }
             copyDirectoryTreeSafely(stagedChild, destChild, posixOps)
         }
         return preserved
+    }
+
+    private fun mergeStockPackContainer(stagedContainer: File, destContainer: File) {
+        if (!stagedContainer.isDirectory || !destContainer.isDirectory) return
+        if (Files.isSymbolicLink(destContainer.toPath())) return
+        stagedContainer.listFiles()?.forEach { stagedSubPack ->
+            val subName = stagedSubPack.name
+            if (!isStockSubPack(subName)) return@forEach
+            val destSubPack = File(destContainer, subName)
+            if (Files.isSymbolicLink(destSubPack.toPath())) {
+                destSubPack.delete()
+            } else if (destSubPack.exists()) {
+                deleteDirectorySafely(destSubPack)
+            }
+            copyDirectoryTreeSafely(stagedSubPack, destSubPack, posixOps)
+        }
     }
 
     private fun copyDirectoryTreeSafely(source: File, dest: File, posixOps: PosixOps) {
@@ -531,18 +607,38 @@ class BdsVersionManager(
     }
 
     private fun wipeBox64Cache(box64CacheDir: File): Int {
-        if (!box64CacheDir.exists()) return 0
+        if (!box64CacheDir.exists() || Files.isSymbolicLink(box64CacheDir.toPath())) return 0
         var removed = 0
         box64CacheDir.listFiles()?.forEach { child ->
             if (Files.isSymbolicLink(child.toPath())) {
                 if (child.delete()) removed += 1
-            } else if (child.isFile) {
+            } else if (Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 if (child.delete()) removed += 1
             } else if (child.isDirectory) {
-                val count = child.walkTopDown().count { it.isFile }
-                if (child.deleteRecursively()) removed += count
+                val count = child.walkTopDown()
+                    .onEnter { !Files.isSymbolicLink(it.toPath()) }
+                    .count { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                if (deleteDirectorySafely(child)) removed += count
             }
         }
         return removed
+    }
+
+    private fun deleteDirectorySafely(dir: File): Boolean {
+        if (Files.isSymbolicLink(dir.toPath())) {
+            return dir.delete()
+        }
+        var ok = true
+        dir.listFiles()?.forEach { child ->
+            val deleted = if (Files.isSymbolicLink(child.toPath())) {
+                child.delete()
+            } else if (child.isDirectory) {
+                deleteDirectorySafely(child)
+            } else {
+                child.delete()
+            }
+            if (!deleted) ok = false
+        }
+        return dir.delete() && ok
     }
 }

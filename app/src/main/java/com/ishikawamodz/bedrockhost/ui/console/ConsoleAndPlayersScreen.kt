@@ -1,6 +1,5 @@
 package com.ishikawamodz.bedrockhost.ui.console
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,11 +9,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fitInside
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -43,13 +44,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.layout.fitInside
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.WindowInsetsRulers
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.bds.PlayerPermissionLevel
@@ -106,7 +108,11 @@ fun ConsoleAndPlayersScreen(
                         count = ConsoleSubTab.entries.size,
                     ),
                 ) {
-                    Text(tab.label)
+                    Text(
+                        text = tab.label,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
@@ -163,6 +169,8 @@ fun ConsoleTabContent(
     onQuickCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var searchExpanded by remember { mutableStateOf(false) }
+
     val filteredLines = remember(
         lines,
         state.clearedAfterSequenceId,
@@ -181,7 +189,7 @@ fun ConsoleTabContent(
     val lastSequence = filteredLines.lastOrNull()?.sequenceId
     LaunchedEffect(lastSequence, state.autoScrollEnabled) {
         if (state.autoScrollEnabled && filteredLines.isNotEmpty()) {
-            listState.animateScrollToItem(filteredLines.lastIndex)
+            listState.scrollToItem(filteredLines.lastIndex)
         }
     }
 
@@ -192,54 +200,106 @@ fun ConsoleTabContent(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = onSearchQueryChange,
-            label = { Text("Search logs") },
-            singleLine = true,
-            trailingIcon = {
-                if (state.searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchQueryChange("") }) {
-                        Icon(
-                            imageVector = BedrockIcons.Close,
-                            contentDescription = "Clear search",
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        )
-
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            FilterChip(
-                selected = state.scriptingFilterOnly,
-                onClick = onToggleScriptingFilter,
-                label = { Text("[Scripting] (${state.scriptingLineCount})") },
-            )
-            FilterChip(
-                selected = state.autoScrollEnabled,
-                onClick = onToggleAutoScroll,
-                label = { Text("Auto-scroll") },
-            )
-            OutlinedButton(onClick = onClearView) {
-                Text("Clear")
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = state.scriptingFilterOnly,
+                    onClick = onToggleScriptingFilter,
+                    label = {
+                        Text(
+                            text = "[Scripting] (${state.scriptingLineCount})",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
+                )
+                FilterChip(
+                    selected = state.autoScrollEnabled,
+                    onClick = onToggleAutoScroll,
+                    label = {
+                        Text(
+                            text = "Auto-scroll",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
+                )
             }
+            IconButton(
+                onClick = {
+                    if (searchExpanded && state.searchQuery.isEmpty()) {
+                        searchExpanded = false
+                    } else if (searchExpanded) {
+                        onSearchQueryChange("")
+                        searchExpanded = false
+                    } else {
+                        searchExpanded = true
+                    }
+                },
+            ) {
+                Icon(
+                    imageVector = if (searchExpanded) BedrockIcons.Close else BedrockIcons.Search,
+                    contentDescription = if (searchExpanded) "Close log search" else "Search logs",
+                    tint = if (searchExpanded || state.searchQuery.isNotEmpty()) {
+                        BedrockColors.CobaltAccent
+                    } else {
+                        BedrockColors.TextSecondary
+                    },
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            IconButton(onClick = onClearView) {
+                Icon(
+                    imageVector = BedrockIcons.Delete,
+                    contentDescription = "Clear console view",
+                    tint = BedrockColors.TextSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        if (searchExpanded || state.searchQuery.isNotEmpty()) {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Search logs…") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = BedrockColors.GraphiteSurface,
+                    unfocusedContainerColor = BedrockColors.GraphiteSurface,
+                ),
+                trailingIcon = {
+                    if (state.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onSearchQueryChange("") }) {
+                            Icon(
+                                imageVector = BedrockIcons.Close,
+                                contentDescription = "Clear search",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            shape = RoundedCornerShape(12.dp),
-            color = BedrockColors.GraphiteBase,
-            border = BorderStroke(1.dp, BedrockColors.GraphiteBorder),
+            shape = RoundedCornerShape(14.dp),
+            color = BedrockColors.TerminalWell,
         ) {
             if (filteredLines.isEmpty()) {
                 Column(
@@ -264,15 +324,16 @@ fun ConsoleTabContent(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    items(
+                    itemsIndexed(
                         items = filteredLines,
-                        key = { it.sequenceId },
-                    ) { line ->
+                        key = { _, line -> line.sequenceId },
+                    ) { _, line ->
                         val color = when (line.tag) {
+                            ConsoleLineTag.HOST -> BedrockColors.CobaltAccent
                             ConsoleLineTag.ERROR -> BedrockColors.StatusError
-                            ConsoleLineTag.SCRIPTING -> BedrockColors.CobaltAccent
+                            ConsoleLineTag.SCRIPTING -> BedrockColors.ScriptingBlue
                             ConsoleLineTag.PLAYER_JOIN,
                             ConsoleLineTag.SERVER_STARTED,
                             ConsoleLineTag.ACCEPTING_CLIENTS,
@@ -284,7 +345,10 @@ fun ConsoleTabContent(
                         }
                         Text(
                             text = line.text,
-                            style = BedrockNumericStyles.labelNumeric,
+                            style = BedrockNumericStyles.labelNumeric.copy(
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                            ),
                             color = color,
                         )
                     }
@@ -305,42 +369,48 @@ fun ConsoleTabContent(
                         Text(
                             text = cmd,
                             style = BedrockNumericStyles.labelNumeric,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     },
-                    enabled = state.isSelectedServerRunning,
+                    enabled = state.canSendCommands,
                 )
             }
         }
 
-        Row(
+        OutlinedTextField(
+            value = state.commandInput,
+            onValueChange = onCommandInputChange,
+            placeholder = { Text("Enter BDS command…") },
+            singleLine = true,
+            isError = state.commandError != null,
+            supportingText = state.commandError?.let { err -> { Text(err) } },
+            shape = RoundedCornerShape(22.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = BedrockColors.GraphiteSurface,
+                unfocusedContainerColor = BedrockColors.GraphiteSurface,
+                errorContainerColor = BedrockColors.GraphiteSurface,
+            ),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { onSendCommand() }),
+            trailingIcon = {
+                val sendEnabled = state.canSendCommands && state.commandInput.isNotBlank()
+                IconButton(
+                    onClick = onSendCommand,
+                    enabled = sendEnabled,
+                ) {
+                    Icon(
+                        imageVector = BedrockIcons.Send,
+                        contentDescription = "Send command",
+                        tint = if (sendEnabled) BedrockColors.CobaltAccent else BedrockColors.TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedTextField(
-                value = state.commandInput,
-                onValueChange = onCommandInputChange,
-                label = { Text("BDS command") },
-                singleLine = true,
-                isError = state.commandError != null,
-                supportingText = state.commandError?.let { err -> { Text(err) } },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { onSendCommand() }),
-                modifier = Modifier.weight(1f),
-            )
-            Button(
-                onClick = onSendCommand,
-                enabled = state.isSelectedServerRunning && state.commandInput.isNotBlank(),
-            ) {
-                Icon(
-                    imageVector = BedrockIcons.Send,
-                    contentDescription = "Send command",
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
+        )
     }
 }
 
@@ -376,10 +446,17 @@ fun PlayersTabContent(
                         text = "Online Players (${state.onlinePlayers.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    if (state.isSelectedServerRunning) {
+                    if (state.canSendCommands) {
                         OutlinedButton(onClick = onReloadLive) {
-                            Text("Reload Live")
+                            Text(
+                                text = "Reload Live",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -397,10 +474,10 @@ fun PlayersTabContent(
             }
         }
 
-        items(
+        itemsIndexed(
             items = state.onlinePlayers,
-            key = { "online-${it.name.lowercase()}" },
-        ) { player ->
+            key = { idx, player -> "online-$idx-${player.name.lowercase()}" },
+        ) { _, player ->
             SectionCard(containerColor = BedrockColors.GraphiteElevated) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -412,29 +489,46 @@ fun PlayersTabContent(
                             text = player.name,
                             style = MaterialTheme.typography.titleMedium,
                             color = BedrockColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = player.xuid?.let { "XUID $it" } ?: "XUID unavailable",
                             style = BedrockNumericStyles.labelNumeric,
                             color = BedrockColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = { onAddAllowlistPlayer(player.name, player.xuid, false) },
                         ) {
-                            Text("Allow")
+                            Text(
+                                text = "Allow",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                         if (player.xuid != null) {
                             OutlinedButton(
                                 onClick = { onUpsertPermission(player.xuid, PlayerPermissionLevel.OPERATOR) },
                             ) {
-                                Text("OP")
+                                Text(
+                                    text = "OP",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
-                        if (state.isSelectedServerRunning) {
+                        if (state.canSendCommands) {
                             TextButton(onClick = { onKickPlayer(player.name) }) {
-                                Text("Kick", color = BedrockColors.StatusError)
+                                Text(
+                                    text = "Kick",
+                                    color = BedrockColors.StatusError,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                     }
@@ -454,11 +548,15 @@ fun PlayersTabContent(
                             text = "Allowlist (allowlist.json)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "server.properties allow-list=${state.allowListEnabledInProps}",
                             style = BedrockNumericStyles.labelNumeric,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Switch(
@@ -484,16 +582,20 @@ fun PlayersTabContent(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Player")
+                        Text(
+                            text = "Add Player",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
         }
 
-        items(
+        itemsIndexed(
             items = state.allowlistEntries,
-            key = { "allow-${it.name.lowercase()}" },
-        ) { entry ->
+            key = { idx, entry -> "allow-$idx-${entry.name.lowercase()}" },
+        ) { _, entry ->
             SectionCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -505,11 +607,15 @@ fun PlayersTabContent(
                             text = entry.name,
                             style = MaterialTheme.typography.titleMedium,
                             color = BedrockColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = entry.xuid?.let { "XUID $it" } ?: "Matched by Gamertag",
                             style = BedrockNumericStyles.labelNumeric,
                             color = BedrockColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     IconButton(onClick = { onRemoveAllowlistPlayer(entry.name) }) {
@@ -552,11 +658,15 @@ fun PlayersTabContent(
                             text = "Permissions (permissions.json)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "Roles assigned by numeric Xbox XUID",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Button(onClick = { showAddPermissionDialog = true }) {
@@ -566,16 +676,20 @@ fun PlayersTabContent(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Role")
+                        Text(
+                            text = "Add Role",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
         }
 
-        items(
+        itemsIndexed(
             items = state.permissionEntries,
-            key = { "perm-${it.xuid}" },
-        ) { entry ->
+            key = { idx, entry -> "perm-$idx-${entry.xuid}" },
+        ) { _, entry ->
             SectionCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -587,6 +701,8 @@ fun PlayersTabContent(
                             text = "XUID ${entry.xuid}",
                             style = BedrockNumericStyles.titleNumeric,
                             color = BedrockColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(modifier = Modifier.size(4.dp))
                         StatusPill(
@@ -615,7 +731,13 @@ fun PlayersTabContent(
                         FilterChip(
                             selected = entry.permission == level,
                             onClick = { onUpsertPermission(entry.xuid, level) },
-                            label = { Text(level.displayName) },
+                            label = {
+                                Text(
+                                    text = level.displayName,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
                         )
                     }
                 }

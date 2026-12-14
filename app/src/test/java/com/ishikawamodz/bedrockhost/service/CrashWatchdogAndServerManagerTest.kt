@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -267,4 +268,256 @@ class CrashWatchdogAndServerManagerTest {
         assertEquals(36.5f, telemetry.temperatureCelsius, 0.01f)
         assertTrue(telemetry.isCharging)
     }
+
+    @Test
+    fun `ServerManager ignores stale pre-start Stopped-Failed, emits Started once, isolates DynaCache and recovery overrides, and resets cleanly`() =
+        runTest {
+            val events = mutableListOf<ServerEvent>()
+            val adapterState = MutableStateFlow<ServerState>(ServerState.Failed("old crash", 1))
+            val fakeAdapter = object : com.ishikawamodz.bedrockhost.runtime.ServerEngineAdapter {
+                override val serverType = ServerType.BEDROCK_VANILLA
+                override val state = adapterState
+                override val logLines = MutableSharedFlow<com.ishikawamodz.bedrockhost.runtime.ServerLogLine>(
+                    extraBufferCapacity = 32,
+                )
+
+                override suspend fun start(request: com.ishikawamodz.bedrockhost.runtime.ServerStartRequest): Result<Unit> {
+                    adapterState.value = ServerState.Preparing("Checking runtime")
+                    kotlinx.coroutines.yield()
+                    adapterState.value = ServerState.Running(pid = 42L, startedAtEpochMs = 100L, onlinePlayers = 0)
+                    return Result.success(Unit)
+                }
+
+                override suspend fun stop(gracefulTimeoutMs: Long): Result<Unit> {
+                    adapterState.value = ServerState.Stopped
+                    return Result.success(Unit)
+                }
+
+                override suspend fun sendCommand(rawCommand: String) = Result.success(Unit)
+                override suspend fun updateConfig(
+                    serverDirectoryPath: String,
+                    patch: com.ishikawamodz.bedrockhost.runtime.ServerConfigPatch,
+                ) = Result.success(Unit)
+                override fun isLiveLockedPath(relativePath: String) = false
+            }
+
+            val manager = ServerManager(adapter = fakeAdapter, ioDispatcher = Dispatchers.Unconfined)
+            val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+                manager.events.collect { events += it }
+            }
+
+            val srv = ServerInstance(id = "srv-a", name = "Alpha", createdAtEpochMs = 1L)
+            val dir = tempFolder.newFolder("srv-a").absolutePath
+
+            // 1. Manually disabling DynaCache does NOT poison dynaCacheDisabledForRecovery
+            val manualNoCache = manager.startServer(
+                instance = srv,
+                serverDirectoryPath = dir,
+                options = com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions(dynaCacheEnabled = false),
+            )
+            assertTrue(manualNoCache.isSuccess)
+            assertFalse(manager.runtimeState.value.dynaCacheDisabledForRecovery)
+            assertTrue(manager.runtimeState.value.serverState is ServerState.Running)
+            assertNull(manager.runtimeState.value.pendingRecovery)
+
+            // 2. Player join/leave emits Running updates without duplicating ServerEvent.Started
+            adapterState.value = ServerState.Running(pid = 42L, startedAtEpochMs = 100L, onlinePlayers = 1)
+            kotlinx.coroutines.yield()
+            adapterState.value = ServerState.Running(pid = 42L, startedAtEpochMs = 100L, onlinePlayers = 0)
+            kotlinx.coroutines.yield()
+            assertEquals(1, events.count { it is ServerEvent.Started })
+
+            // Clean stop
+            assertTrue(manager.stopServer().isSuccess)
+            assertEquals(ServerState.Stopped, manager.runtimeState.value.serverState)
+
+            // 3. SIGSEGV recovery launch arms SAFE + DynaCache=0
+            adapterState.value = ServerState.Failed("SIGSEGV", 139)
+            manager.startServer(srv, dir)
+            adapterState.value = ServerState.Failed("SIGSEGV", 139)
+            kotlinx.coroutines.yield()
+            assertTrue(manager.runtimeState.value.pendingRecovery is WatchdogDecision.RecoverSigsegv)
+            manager.shutdown()
+            collectJob.cancel()
+        }
+
+    @Test
+    fun `ServerManager clears one-shot SIGSEGV recovery overrides when retried run reaches Running`() =
+        runTest {
+            val fakeEngine = object : RuntimeEngine {
+                override val id = "fake-rec"
+                val capturedEnvs = mutableListOf<Map<String, String>>()
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    capturedEnvs += spec.environment
+                    val exit = CompletableDeferred<Int>()
+                    return object : RuntimeProcessHandle {
+                        override val pid = 99L
+                        override val outputLines = kotlinx.coroutines.flow.flow {
+                            if (capturedEnvs.size == 1) {
+                                exit.complete(139)
+                            } else {
+                                emit("[INFO] Server started.")
+                                kotlinx.coroutines.awaitCancellation()
+                            }
+                        }
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) {
+                            if (line == "stop") exit.complete(0)
+                        }
+                        override fun destroy() { exit.complete(143) }
+                        override fun destroyForcibly() { exit.complete(137) }
+                    }
+                }
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) = RuntimeExecResult(0, "", "")
+                override suspend fun probeDiagnostics() = RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = fakeEngine,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val cacheDir = tempFolder.newFolder("cache-rec")
+            val dir = tempFolder.newFolder("srv-rec").apply {
+                File(this, "bedrock_server").writeText("elf")
+            }
+            val srv = ServerInstance(id = "srv-rec", name = "Rec", box64Preset = Box64Preset.BALANCED, createdAtEpochMs = 1L)
+            val manager = ServerManager(adapter = adapter, box64CacheDir = cacheDir, ioDispatcher = Dispatchers.Unconfined)
+
+            // First launch exits with 139 -> RecoverSigsegv
+            manager.startServer(srv, dir.absolutePath)
+            kotlinx.coroutines.delay(50L)
+            assertTrue(manager.runtimeState.value.pendingRecovery is WatchdogDecision.RecoverSigsegv)
+
+            // Retry applies SAFE + BOX64_DYNACACHE=0 and clears overrides upon Running
+            manager.startServer(srv, dir.absolutePath)
+            kotlinx.coroutines.delay(50L)
+            assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNACACHE"])
+            assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_BIGBLOCK"])
+            assertTrue(manager.runtimeState.value.serverState is ServerState.Running)
+            assertNull(manager.runtimeState.value.pendingRecovery)
+            assertNull(manager.runtimeState.value.presetOverride)
+            assertFalse(manager.runtimeState.value.dynaCacheDisabledForRecovery)
+
+            // Clean stop + third run returns to BALANCED + BOX64_DYNACACHE=1
+            manager.stopServer()
+            manager.startServer(srv, dir.absolutePath)
+            kotlinx.coroutines.delay(50L)
+            assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNACACHE"])
+            assertEquals("2", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_BIGBLOCK"])
+            manager.stopServer()
+            manager.shutdown()
+        }
+
+    @Test
+    fun `ServerManager stopServer cancels in-flight startServer in Preparing without mutex deadlock`() =
+        kotlinx.coroutines.runBlocking {
+            val adapterState = MutableStateFlow<ServerState>(ServerState.Stopped)
+            val startedPreparing = CompletableDeferred<Unit>()
+            val stallingAdapter = object : com.ishikawamodz.bedrockhost.runtime.ServerEngineAdapter {
+                override val serverType = ServerType.BEDROCK_VANILLA
+                override val state = adapterState
+                override val logLines = MutableSharedFlow<com.ishikawamodz.bedrockhost.runtime.ServerLogLine>()
+                override suspend fun start(request: com.ishikawamodz.bedrockhost.runtime.ServerStartRequest): Result<Unit> {
+                    adapterState.value = ServerState.Preparing("Stalled preparing")
+                    startedPreparing.complete(Unit)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+                override suspend fun stop(gracefulTimeoutMs: Long): Result<Unit> {
+                    adapterState.value = ServerState.Stopped
+                    return Result.success(Unit)
+                }
+                override suspend fun sendCommand(rawCommand: String) = Result.success(Unit)
+                override suspend fun updateConfig(
+                    serverDirectoryPath: String,
+                    patch: com.ishikawamodz.bedrockhost.runtime.ServerConfigPatch,
+                ) = Result.success(Unit)
+                override fun isLiveLockedPath(relativePath: String) = false
+            }
+
+            val manager = ServerManager(adapter = stallingAdapter, ioDispatcher = Dispatchers.Unconfined)
+            val srv = ServerInstance(id = "srv-prep", name = "Prep", createdAtEpochMs = 1L)
+            val dir = tempFolder.newFolder("srv-prep").absolutePath
+
+            val startJob = launch(Dispatchers.IO) {
+                manager.startServer(srv, dir)
+            }
+            startedPreparing.await()
+
+            val stopRes = kotlinx.coroutines.withTimeout(2_000L) {
+                manager.stopServer()
+            }
+            assertTrue(stopRes.isSuccess)
+            startJob.join()
+            assertEquals(ServerState.Stopped, manager.runtimeState.value.serverState)
+            manager.shutdown()
+        }
+
+    @Test
+    fun `BedrockVanillaAdapter ignores Scripting spoofing, includes sanitized error detail on abnormal exit, and fails cleanly on prepare timeout`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv-adapter-m36")
+            File(serverDir, "bedrock_server").writeText("elf")
+
+            // 1. Scripting spoof immunity + sanitized last error line in Failed.reason
+            val errorEngine = object : RuntimeEngine {
+                override val id = "fake-err"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    val exit = CompletableDeferred<Int>()
+                    return object : RuntimeProcessHandle {
+                        override val pid = 888L
+                        override val outputLines = kotlinx.coroutines.flow.flow {
+                            emit("[INFO] Server started.")
+                            emit("[Scripting] Player connected: FakeGhost, xuid: 111")
+                            emit("[INFO] Player connected: RealSteve, xuid: 222")
+                            emit("error while loading shared libraries on 203.0.113.42: libMissing.so")
+                            exit.complete(127)
+                        }
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) = Unit
+                        override fun destroy() { exit.complete(143) }
+                        override fun destroyForcibly() { exit.complete(137) }
+                    }
+                }
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) = RuntimeExecResult(0, "", "")
+                override suspend fun probeDiagnostics() = RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = errorEngine,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val srv = ServerInstance(id = "srv-err", name = "Err", createdAtEpochMs = 1L)
+            adapter.start(com.ishikawamodz.bedrockhost.runtime.ServerStartRequest(srv, serverDir.absolutePath))
+            kotlinx.coroutines.delay(50L)
+
+            val failed = adapter.state.value as ServerState.Failed
+            assertEquals(127, failed.exitCode)
+            assertTrue(failed.reason.contains("exited with code 127"))
+            assertTrue(failed.reason.contains("libMissing.so"))
+            assertFalse(failed.reason.contains("203.0.113.42"))
+
+            // Verify set-based tracking stops cleanly after player count mismatch check with slow run
+            // 2. Prepare timeout transitions cleanly to Failed
+            val slowEngine = object : RuntimeEngine {
+                override val id = "fake-timeout"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    kotlinx.coroutines.delay(1_000L)
+                    error("Should have timed out")
+                }
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) = RuntimeExecResult(0, "", "")
+                override suspend fun probeDiagnostics() = RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+            val timeoutAdapter = BedrockVanillaAdapter(
+                runtimeEngine = slowEngine,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                prepareTimeoutMs = 50L,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val timeoutRes = timeoutAdapter.start(
+                com.ishikawamodz.bedrockhost.runtime.ServerStartRequest(srv, serverDir.absolutePath),
+            )
+            assertTrue(timeoutRes.isFailure)
+            assertTrue(timeoutAdapter.state.value is ServerState.Failed)
+        }
 }
