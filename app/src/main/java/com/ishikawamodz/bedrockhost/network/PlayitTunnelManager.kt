@@ -38,6 +38,7 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 
+@kotlinx.serialization.Serializable
 enum class PlayitTunnelMode {
     NETHERNET_WITH_SIGNALING,
     DUAL_TUNNEL_TCP_AND_UDP_RANGE,
@@ -92,6 +93,8 @@ class PlayitTunnelManager(
         const val MODE_SECRET_0600 = 384 // 0600
         const val MODE_CERTS_0700 = 448 // 0700
         const val SOCKET_FILE_NAME = "playit.sock"
+
+        private val SECRET_LINE_REGEX = Regex("""(?m)^\s*secret\s*=\s*"([^"\r\n\\]+)"\s*$""")
 
         private val DNS_ERROR_PATTERNS = listOf(
             "failed to lookup address information",
@@ -168,6 +171,20 @@ class PlayitTunnelManager(
         } finally {
             tempFile.delete()
         }
+    }
+
+    fun hasConfiguredSecret(): Boolean = readConfiguredSecretOrNull() != null
+
+    fun readConfiguredSecretOrNull(): String? {
+        if (!secretFile.isFile) return null
+        val text = runCatching { secretFile.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        val match = SECRET_LINE_REGEX.find(text) ?: return null
+        val candidate = match.groupValues.getOrNull(1) ?: return null
+        return runCatching { validateSecretKey(candidate) }.getOrNull()
+    }
+
+    fun clearSecretFile(): Boolean {
+        return !secretFile.exists() || secretFile.delete()
     }
 
     fun preparePlayitFiles(secretKey: String) {

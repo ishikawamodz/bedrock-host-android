@@ -182,6 +182,12 @@ class ProotRuntimeEngine(
         private set
 
     @Volatile
+    var forceNoSeccomp: Boolean = false
+
+    val effectiveNoSeccomp: Boolean
+        get() = isDegradedNoSeccomp || forceNoSeccomp
+
+    @Volatile
     var lastBox64Version: String? = null
         private set
 
@@ -330,7 +336,7 @@ class ProotRuntimeEngine(
 
     fun buildSanitizedEnvironment(
         specEnv: Map<String, String> = emptyMap(),
-        useNoSeccomp: Boolean = isDegradedNoSeccomp,
+        useNoSeccomp: Boolean = effectiveNoSeccomp,
     ): Map<String, String> {
         val env = linkedMapOf(
             "PROOT_TMP_DIR" to prootTmpDir.absolutePath,
@@ -358,7 +364,7 @@ class ProotRuntimeEngine(
             prepareRootfsHygiene()
         }
         val command = buildProotCommand(spec)
-        val env = buildSanitizedEnvironment(spec.environment, useNoSeccomp = isDegradedNoSeccomp)
+        val env = buildSanitizedEnvironment(spec.environment, useNoSeccomp = effectiveNoSeccomp)
         val child = withContext(ioDispatcher) {
             processExecutor.start(command, env, rootfsDir)
         }
@@ -423,7 +429,7 @@ class ProotRuntimeEngine(
     }
 
     override suspend fun executeOneshot(spec: RuntimeLaunchSpec): RuntimeExecResult {
-        return executeOneshotWithSeccompOption(spec, useNoSeccomp = isDegradedNoSeccomp)
+        return executeOneshotWithSeccompOption(spec, useNoSeccomp = effectiveNoSeccomp)
     }
 
     suspend fun runSelfCheck(): SelfCheckResult {
@@ -493,8 +499,8 @@ class ProotRuntimeEngine(
             totalRamBytes = totalRam,
             availableRamBytes = availRam,
             cpuCoreCount = cpuCoreCountProvider().coerceAtLeast(1),
-            seccompEnabled = !isDegradedNoSeccomp,
-            isDegradedNoSeccomp = isDegradedNoSeccomp,
+            seccompEnabled = !effectiveNoSeccomp,
+            isDegradedNoSeccomp = effectiveNoSeccomp,
             dynaCacheEnabled = true,
             dynaCacheSizeBytes = cacheSize,
             selfCheckOutput = lastSelfCheckOutput,

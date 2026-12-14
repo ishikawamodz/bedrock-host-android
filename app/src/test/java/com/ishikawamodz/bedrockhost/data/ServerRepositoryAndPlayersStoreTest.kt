@@ -1,0 +1,115 @@
+package com.ishikawamodz.bedrockhost.data
+
+import com.ishikawamodz.bedrockhost.bds.PlayerConfigStore
+import com.ishikawamodz.bedrockhost.bds.PlayerPermissionLevel
+import com.ishikawamodz.bedrockhost.service.ConsoleRingBuffer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class ServerRepositoryAndPlayersStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `ServerRepository supports Create, Switch, Rename, Delete guard, and path containment`() =
+        runTest {
+            val root = tempFolder.newFolder("servers")
+            val repo = ServerRepository(
+                store = InMemoryHostStateStore(),
+                serversRootDir = root,
+                nowEpochMs = { 10_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            val initial = repo.ensureDefaultServerIfEmpty()
+            assertEquals(1, initial.servers.size)
+            val firstId = initial.selectedServer!!.id
+            assertTrue(repo.serverDirectory(firstId).isDirectory)
+
+            val created = repo.createServer("Creative Lab", ipv4Port = 19134, ipv6Port = 19135).getOrThrow()
+            assertEquals("Creative Lab", created.name)
+            assertEquals(19134, created.ipv4Port)
+            assertEquals(created.id, repo.snapshot.first().selectedServerId)
+
+            repo.renameServer(created.id, "Redstone Lab").getOrThrow()
+            assertEquals("Redstone Lab", repo.snapshot.first().selectedServer?.name)
+
+            // Deleting while running fails closed
+            val blocked = repo.deleteServer(created.id, activeRunningServerId = created.id)
+            assertTrue(blocked.isFailure)
+            assertTrue(repo.serverDirectory(created.id).isDirectory)
+
+            // Deleting after stopped removes server and directory
+            val deleted = repo.deleteServer(created.id, activeRunningServerId = null)
+            assertTrue(deleted.isSuccess)
+            assertFalse(repo.serverDirectory(created.id).exists())
+            assertEquals(firstId, repo.snapshot.first().selectedServerId)
+
+            // Checklist persistence
+            repo.toggleChecklistItem("disable_ppk", true)
+            assertTrue("disable_ppk" in repo.snapshot.first().osChecklistCompleted)
+
+            // Path traversal rejection
+            assertThrows(IllegalArgumentException::class.java) {
+                repo.serverDirectory("../outside")
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                repo.serverDirectory("a/b")
+            }
+        }
+
+    @Test
+    fun `PlayerConfigStore manages allowlist and permissions atomically with validation`() {
+        val serverDir = tempFolder.newFolder("srv-players")
+
+        assertTrue(
+            PlayerConfigStore.addAllowlistPlayer(serverDir, "Bad\nName").isFailure,
+        )
+        val allow1 = PlayerConfigStore.addAllowlistPlayer(
+            serverDir = serverDir,
+            playerName = "Alex Smith",
+            xuid = "253541234567",
+            ignoresPlayerLimit = false,
+        ).getOrThrow()
+        assertEquals(1, allow1.size)
+        assertEquals("Alex Smith", allow1.single().name)
+
+        val toggled = PlayerConfigStore.toggleIgnoresPlayerLimit(serverDir, "Alex Smith", true)
+        assertTrue(toggled.single().ignoresPlayerLimit)
+
+        val afterRemove = PlayerConfigStore.removeAllowlistPlayer(serverDir, "Alex Smith")
+        assertTrue(afterRemove.isEmpty())
+
+        assertTrue(PlayerConfigStore.upsertPermission(serverDir, "not-numeric", PlayerPermissionLevel.OPERATOR).isFailure)
+        PlayerConfigStore.upsertPermission(serverDir, "253547654321", PlayerPermissionLevel.MEMBER).getOrThrow()
+        PlayerConfigStore.upsertPermission(serverDir, "253547654321", PlayerPermissionLevel.OPERATOR).getOrThrow()
+
+        val perms = PlayerConfigStore.readPermissions(serverDir)
+        assertEquals(1, perms.size)
+        assertEquals(PlayerPermissionLevel.OPERATOR, perms.single().permission)
+        assertTrue(File(serverDir, "permissions.json").readText().contains("\"operator\""))
+
+        val removedPerms = PlayerConfigStore.removePermission(serverDir, "253547654321")
+        assertTrue(removedPerms.isEmpty())
+    }
+
+    @Test
+    fun `ConsoleRingBuffer extracts and removes online player XUIDs accurately`() {
+        val ring = ConsoleRingBuffer()
+        ring.append("[INFO] Player connected: Steve, xuid: 253547654321")
+        assertEquals("253547654321", ring.signals.value.connectedPlayerXuids["Steve"])
+
+        ring.append("[INFO] Player disconnected: Steve, xuid: 253547654321")
+        assertFalse(ring.signals.value.connectedPlayerXuids.containsKey("Steve"))
+    }
+}

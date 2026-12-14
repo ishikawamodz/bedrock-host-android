@@ -1,0 +1,217 @@
+package com.ishikawamodz.bedrockhost.ui.config
+
+import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
+import com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.ServerState
+import com.ishikawamodz.bedrockhost.core.model.ServerType
+import com.ishikawamodz.bedrockhost.data.InMemoryHostStateStore
+import com.ishikawamodz.bedrockhost.data.ServerRepository
+import com.ishikawamodz.bedrockhost.runtime.ServerConfigPatch
+import com.ishikawamodz.bedrockhost.runtime.ServerEngineAdapter
+import com.ishikawamodz.bedrockhost.runtime.ServerLogLine
+import com.ishikawamodz.bedrockhost.runtime.ServerStartRequest
+import com.ishikawamodz.bedrockhost.service.ServerManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ConfigAndPresetGateTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun createFakeManager(cacheDir: File): ServerManager {
+        val adapter = object : ServerEngineAdapter {
+            override val serverType = ServerType.BEDROCK_VANILLA
+            override val state = MutableStateFlow<ServerState>(ServerState.Stopped)
+            override val logLines = MutableSharedFlow<ServerLogLine>()
+            override suspend fun start(request: ServerStartRequest) = Result.success(Unit)
+            override suspend fun stop(gracefulTimeoutMs: Long) = Result.success(Unit)
+            override suspend fun sendCommand(rawCommand: String) = Result.success(Unit)
+            override suspend fun updateConfig(serverDirectoryPath: String, patch: ServerConfigPatch) =
+                Result.success(Unit)
+            override fun isLiveLockedPath(relativePath: String) = false
+        }
+        return ServerManager(
+            adapter = adapter,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+    }
+
+    @Test
+    fun `Vanilla-Safe diff preview computes diffs without mutating file until confirmed`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers")
+        val cacheDir = tempFolder.newFolder("box64_cache")
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = serversRoot,
+            nowEpochMs = { 1_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val snap = repo.ensureDefaultServerIfEmpty()
+        val server = snap.selectedServer!!
+        val propsFile = File(repo.serverDirectory(server.id), "server.properties")
+        val originalText = """
+            # Preserve this comment
+            server-name=Test World
+            compression-algorithm=zlib
+            compression-threshold=1
+            max-threads=8
+            content-log-file-enabled=true
+        """.trimIndent() + "\n"
+        propsFile.writeText(originalText)
+
+        val manager = createFakeManager(cacheDir)
+        val vm = ConfigViewModel(
+            serverRepository = repo,
+            serverManager = manager,
+            box64CacheDir = cacheDir,
+            cpuCoresProvider = { 8 },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+        vm.loadForSelectedServer()
+        advanceUntilIdle()
+
+        // Open preview -> exact diffs calculated, file untouched
+        vm.openVanillaSafePreview()
+        advanceUntilIdle()
+        val preview = vm.uiState.value.vanillaSafePreview
+        assertTrue(preview.visible)
+        assertEquals(8, preview.cpuCores)
+        assertEquals(
+            listOf(
+                PropertyDiffEntry("compression-algorithm", "zlib", "snappy"),
+                PropertyDiffEntry("compression-threshold", "1", "256"),
+                PropertyDiffEntry("max-threads", "8", "4"),
+                PropertyDiffEntry("content-log-file-enabled", "true", "false"),
+            ),
+            preview.diffs,
+        )
+        assertEquals(originalText, propsFile.readText())
+        assertEquals("zlib", vm.uiState.value.document["compression-algorithm"])
+
+        // Dismiss -> file still untouched
+        vm.dismissVanillaSafePreview()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.vanillaSafePreview.visible)
+        assertEquals(originalText, propsFile.readText())
+
+        // Re-open & confirm -> atomic write & comments preserved
+        vm.openVanillaSafePreview()
+        vm.confirmApplyVanillaSafe()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.vanillaSafePreview.visible)
+
+        val savedDoc = ServerPropertiesStore.readFile(propsFile)
+        assertEquals("snappy", savedDoc["compression-algorithm"])
+        assertEquals("256", savedDoc["compression-threshold"])
+        assertEquals("4", savedDoc["max-threads"])
+        assertEquals("false", savedDoc["content-log-file-enabled"])
+        assertEquals("Test World", savedDoc["server-name"])
+        assertTrue(propsFile.readText().contains("# Preserve this comment"))
+
+        // Subsequent preview reports zero diffs
+        vm.openVanillaSafePreview()
+        assertTrue(vm.uiState.value.vanillaSafePreview.diffs.isEmpty())
+
+        collectJob.cancel()
+        manager.shutdown()
+    }
+
+    @Test
+    fun `FAST preset warning gate requires explicit confirmation before switching preset`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers-preset")
+        val cacheDir = tempFolder.newFolder("box64_cache_preset")
+        val staleCacheFile = File(cacheDir, "block_01.bin").apply { writeText("cached") }
+
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = serversRoot,
+            nowEpochMs = { 1_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        repo.ensureDefaultServerIfEmpty()
+        val manager = createFakeManager(cacheDir)
+        val vm = ConfigViewModel(
+            serverRepository = repo,
+            serverManager = manager,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+        vm.loadForSelectedServer()
+        advanceUntilIdle()
+
+        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
+
+        // Requesting FAST opens warning without switching immediately
+        vm.requestBox64Preset(Box64Preset.FAST)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.showFastPresetWarning)
+        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
+
+        // Dismissing keeps previous preset
+        vm.dismissFastPresetWarning()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.showFastPresetWarning)
+        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
+
+        // Confirming switches to FAST
+        vm.requestBox64Preset(Box64Preset.FAST)
+        vm.confirmFastPreset()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.showFastPresetWarning)
+        assertEquals(Box64Preset.FAST, repo.snapshot.first().selectedServer?.box64Preset)
+
+        // Switching to SAFE needs no warning gate
+        vm.requestBox64Preset(Box64Preset.SAFE)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.showFastPresetWarning)
+        assertEquals(Box64Preset.SAFE, repo.snapshot.first().selectedServer?.box64Preset)
+
+        // Manual Clear DynaCache removes cache files and resets byte counter
+        assertTrue(staleCacheFile.exists())
+        vm.clearDynaCache()
+        advanceUntilIdle()
+        assertFalse(staleCacheFile.exists())
+        assertEquals(0L, vm.uiState.value.dynaCacheSizeBytes)
+
+        collectJob.cancel()
+        manager.shutdown()
+    }
+}

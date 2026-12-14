@@ -1,0 +1,427 @@
+package com.ishikawamodz.bedrockhost.ui.config
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
+import com.ishikawamodz.bedrockhost.bds.PropertyLine
+import com.ishikawamodz.bedrockhost.bds.ServerPropertiesDocument
+import com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.data.ServerRepository
+import com.ishikawamodz.bedrockhost.data.ServerSettings
+import com.ishikawamodz.bedrockhost.service.ServerManager
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class ConfigSubSection(val label: String) {
+    PROPERTIES("server.properties"),
+    ENGINE_BOX64("Engine & Box64"),
+}
+
+enum class ConfigEditorMode(val label: String) {
+    VISUAL("Visual"),
+    RAW("Raw"),
+}
+
+@Immutable
+data class VanillaSafeDiffPreviewState(
+    val visible: Boolean = false,
+    val diffs: List<PropertyDiffEntry> = emptyList(),
+    val cpuCores: Int = 1,
+)
+
+@Immutable
+data class ConfigUiState(
+    val selectedServer: ServerInstance? = null,
+    val serverSettings: ServerSettings = ServerSettings(),
+    val isSelectedServerRunning: Boolean = false,
+    val subSection: ConfigSubSection = ConfigSubSection.PROPERTIES,
+    val editorMode: ConfigEditorMode = ConfigEditorMode.VISUAL,
+    val document: ServerPropertiesDocument = ServerPropertiesDocument(),
+    val rawText: String = "",
+    val hasUnsavedChanges: Boolean = false,
+    val rawValidationError: String? = null,
+    val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
+    val showFastPresetWarning: Boolean = false,
+    val dynaCacheSizeBytes: Long = 0L,
+)
+
+private data class ConfigLocalState(
+    val subSection: ConfigSubSection = ConfigSubSection.PROPERTIES,
+    val editorMode: ConfigEditorMode = ConfigEditorMode.VISUAL,
+    val document: ServerPropertiesDocument = ServerPropertiesDocument(),
+    val rawText: String = "",
+    val hasUnsavedChanges: Boolean = false,
+    val rawValidationError: String? = null,
+    val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
+    val showFastPresetWarning: Boolean = false,
+    val dynaCacheSizeBytes: Long = 0L,
+)
+
+class ConfigViewModel(
+    private val serverRepository: ServerRepository,
+    private val serverManager: ServerManager,
+    private val box64CacheDir: File? = null,
+    private val onEngineFlagsChanged: (link2SymlinkEnabled: Boolean, forceNoSeccomp: Boolean) -> Unit = { _, _ -> },
+    private val cpuCoresProvider: () -> Int = { Runtime.getRuntime().availableProcessors().coerceAtLeast(1) },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
+
+    private val localState = MutableStateFlow(ConfigLocalState())
+    private val messages = Channel<String>(Channel.BUFFERED)
+    val messageEvents: Flow<String> = messages.receiveAsFlow()
+
+    val uiState: StateFlow<ConfigUiState> = combine(
+        serverRepository.snapshot,
+        serverManager.runtimeState,
+        localState,
+    ) { storeSnap, runtime, local ->
+        val selected = storeSnap.selectedServer
+        val settings = selected?.let { storeSnap.settingsFor(it.id) } ?: ServerSettings()
+        val isRunning = selected != null &&
+            runtime.isRunningOrStarting &&
+            runtime.activeServer?.id == selected.id
+        ConfigUiState(
+            selectedServer = selected,
+            serverSettings = settings,
+            isSelectedServerRunning = isRunning,
+            subSection = local.subSection,
+            editorMode = local.editorMode,
+            document = local.document,
+            rawText = local.rawText,
+            hasUnsavedChanges = local.hasUnsavedChanges,
+            rawValidationError = local.rawValidationError,
+            vanillaSafePreview = local.vanillaSafePreview,
+            showFastPresetWarning = local.showFastPresetWarning,
+            dynaCacheSizeBytes = local.dynaCacheSizeBytes,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = ConfigUiState(),
+    )
+
+    fun loadForSelectedServer() {
+        val server = uiState.value.selectedServer ?: return
+        viewModelScope.launch {
+            val (doc, cacheBytes) = withContext(ioDispatcher) {
+                val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                val parsed = ServerPropertiesStore.readFile(propsFile)
+                val size = computeDirSize(box64CacheDir)
+                parsed to size
+            }
+            localState.value = localState.value.copy(
+                document = doc,
+                rawText = doc.serialize(),
+                hasUnsavedChanges = false,
+                rawValidationError = null,
+                vanillaSafePreview = VanillaSafeDiffPreviewState(),
+                dynaCacheSizeBytes = cacheBytes,
+            )
+        }
+    }
+
+    fun selectSubSection(section: ConfigSubSection) {
+        localState.value = localState.value.copy(subSection = section)
+        if (section == ConfigSubSection.ENGINE_BOX64) {
+            refreshDynaCacheSize()
+        }
+    }
+
+    fun selectEditorMode(mode: ConfigEditorMode) {
+        val current = localState.value
+        if (current.editorMode == mode) return
+        if (mode == ConfigEditorMode.RAW) {
+            localState.value = current.copy(
+                editorMode = ConfigEditorMode.RAW,
+                rawText = current.document.serialize(),
+                rawValidationError = null,
+            )
+        } else {
+            val parsed = ServerPropertiesStore.parse(current.rawText)
+            localState.value = current.copy(
+                editorMode = ConfigEditorMode.VISUAL,
+                document = parsed,
+                rawValidationError = null,
+            )
+        }
+    }
+
+    fun updatePropertyValue(key: String, value: String) {
+        if (value.contains('\n') || value.contains('\r')) return
+        val updatedDoc = localState.value.document.withProperty(key, value)
+        localState.value = localState.value.copy(
+            document = updatedDoc,
+            rawText = updatedDoc.serialize(),
+            hasUnsavedChanges = true,
+            rawValidationError = null,
+        )
+    }
+
+    fun addOrUpdateCustomProperty(key: String, value: String): Result<Unit> {
+        val cleanKey = key.trim()
+        return runCatching {
+            val updatedDoc = localState.value.document.withProperty(cleanKey, value)
+            localState.value = localState.value.copy(
+                document = updatedDoc,
+                rawText = updatedDoc.serialize(),
+                hasUnsavedChanges = true,
+            )
+        }
+    }
+
+    fun updateRawText(raw: String) {
+        localState.value = localState.value.copy(
+            rawText = raw,
+            hasUnsavedChanges = true,
+            rawValidationError = null,
+        )
+    }
+
+    fun saveProperties() {
+        val state = uiState.value
+        val server = state.selectedServer ?: return
+        val docToSave = try {
+            if (state.editorMode == ConfigEditorMode.RAW) {
+                ServerPropertiesStore.parse(state.rawText)
+            } else {
+                state.document
+            }
+        } catch (t: Throwable) {
+            localState.value = localState.value.copy(
+                rawValidationError = t.message ?: "Malformed properties text",
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            val writeResult = withContext(ioDispatcher) {
+                runCatching {
+                    val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                    ServerPropertiesStore.writeAtomic(propsFile, docToSave)
+                }
+            }
+            writeResult.onSuccess {
+                syncPortsToInstance(server.id, docToSave)
+                localState.value = localState.value.copy(
+                    document = docToSave,
+                    rawText = docToSave.serialize(),
+                    hasUnsavedChanges = false,
+                    rawValidationError = null,
+                )
+                messages.trySend("Saved server.properties")
+            }.onFailure { err ->
+                messages.trySend(err.message ?: "Failed to save server.properties")
+            }
+        }
+    }
+
+    fun openVanillaSafePreview() {
+        val current = localState.value
+        val baseDoc = if (current.editorMode == ConfigEditorMode.RAW) {
+            ServerPropertiesStore.parse(current.rawText)
+        } else {
+            current.document
+        }
+        val cores = cpuCoresProvider().coerceAtLeast(1)
+        val diffs = ServerPropertiesStore.previewVanillaSafeOptimizations(baseDoc, cores)
+        localState.value = current.copy(
+            vanillaSafePreview = VanillaSafeDiffPreviewState(
+                visible = true,
+                diffs = diffs,
+                cpuCores = cores,
+            ),
+        )
+    }
+
+    fun dismissVanillaSafePreview() {
+        localState.value = localState.value.copy(
+            vanillaSafePreview = VanillaSafeDiffPreviewState(visible = false),
+        )
+    }
+
+    fun confirmApplyVanillaSafe() {
+        val state = uiState.value
+        val server = state.selectedServer
+        val baseDoc = if (state.editorMode == ConfigEditorMode.RAW) {
+            ServerPropertiesStore.parse(state.rawText)
+        } else {
+            state.document
+        }
+        val cores = state.vanillaSafePreview.cpuCores.coerceAtLeast(1)
+        val (updatedDoc, appliedDiffs) = ServerPropertiesStore.applyVanillaSafeOptimizations(
+            document = baseDoc,
+            cpuCores = cores,
+        )
+
+        viewModelScope.launch {
+            if (server != null) {
+                withContext(ioDispatcher) {
+                    val propsFile = File(serverRepository.serverDirectory(server.id), "server.properties")
+                    ServerPropertiesStore.writeAtomic(propsFile, updatedDoc)
+                }
+                syncPortsToInstance(server.id, updatedDoc)
+            }
+            localState.value = localState.value.copy(
+                document = updatedDoc,
+                rawText = updatedDoc.serialize(),
+                hasUnsavedChanges = false,
+                vanillaSafePreview = VanillaSafeDiffPreviewState(visible = false),
+            )
+            messages.trySend(
+                if (appliedDiffs.isEmpty()) {
+                    "server.properties already matches Vanilla-Safe settings"
+                } else {
+                    "Applied Vanilla-Safe optimizations (${appliedDiffs.size} updated)"
+                },
+            )
+        }
+    }
+
+    fun requestBox64Preset(preset: Box64Preset) {
+        val server = uiState.value.selectedServer ?: return
+        if (server.box64Preset == preset) return
+        if (preset.requiresDataLossWarning) {
+            localState.value = localState.value.copy(showFastPresetWarning = true)
+            return
+        }
+        commitBox64Preset(server.id, preset)
+    }
+
+    fun dismissFastPresetWarning() {
+        localState.value = localState.value.copy(showFastPresetWarning = false)
+    }
+
+    fun confirmFastPreset() {
+        val server = uiState.value.selectedServer ?: return
+        localState.value = localState.value.copy(showFastPresetWarning = false)
+        commitBox64Preset(server.id, Box64Preset.FAST)
+    }
+
+    private fun commitBox64Preset(serverId: String, preset: Box64Preset) {
+        viewModelScope.launch {
+            serverManager.clearRecoveryOverrides()
+            serverRepository.updateServerInstance(serverId) {
+                it.copy(box64Preset = preset)
+            }
+            messages.trySend("Box64 preset set to ${preset.displayName}")
+        }
+    }
+
+    fun setDynaCacheEnabled(enabled: Boolean) {
+        val server = uiState.value.selectedServer ?: return
+        viewModelScope.launch {
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(dynaCacheEnabled = enabled)
+            }
+        }
+    }
+
+    fun setDynarecPause(enabled: Boolean) {
+        val server = uiState.value.selectedServer ?: return
+        viewModelScope.launch {
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(dynarecPause = enabled)
+            }
+        }
+    }
+
+    fun setLink2SymlinkEnabled(enabled: Boolean) {
+        val server = uiState.value.selectedServer ?: return
+        val forceNoSeccomp = uiState.value.serverSettings.forceNoSeccomp
+        viewModelScope.launch {
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(link2SymlinkEnabled = enabled)
+            }
+            onEngineFlagsChanged(enabled, forceNoSeccomp)
+        }
+    }
+
+    fun setForceNoSeccomp(enabled: Boolean) {
+        val server = uiState.value.selectedServer ?: return
+        val link2Symlink = uiState.value.serverSettings.link2SymlinkEnabled
+        viewModelScope.launch {
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(forceNoSeccomp = enabled)
+            }
+            onEngineFlagsChanged(link2Symlink, enabled)
+        }
+    }
+
+    fun clearDynaCache() {
+        viewModelScope.launch {
+            val cleared = withContext(ioDispatcher) {
+                serverManager.wipeBox64Cache()
+            }
+            val size = withContext(ioDispatcher) { computeDirSize(box64CacheDir) }
+            localState.value = localState.value.copy(dynaCacheSizeBytes = size)
+            messages.trySend(
+                if (cleared) "Box64 DynaCache cleared" else "Could not fully clear Box64 DynaCache",
+            )
+        }
+    }
+
+    fun refreshDynaCacheSize() {
+        viewModelScope.launch {
+            val size = withContext(ioDispatcher) { computeDirSize(box64CacheDir) }
+            localState.value = localState.value.copy(dynaCacheSizeBytes = size)
+        }
+    }
+
+    private suspend fun syncPortsToInstance(serverId: String, doc: ServerPropertiesDocument) {
+        val v4 = doc["server-port"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+        val v6 = doc["server-portv6"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+        if (v4 != null || v6 != null) {
+            serverRepository.updateServerInstance(serverId) { instance ->
+                instance.copy(
+                    ipv4Port = v4 ?: instance.ipv4Port,
+                    ipv6Port = v6 ?: instance.ipv6Port,
+                )
+            }
+        }
+    }
+
+    private fun computeDirSize(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        var total = 0L
+        dir.walkTopDown().forEach { file ->
+            if (file.isFile) total += file.length().coerceAtLeast(0L)
+        }
+        return total
+    }
+
+    fun orderedEditableEntries(doc: ServerPropertiesDocument): List<PropertyLine.Entry> {
+        return doc.lines.filterIsInstance<PropertyLine.Entry>()
+    }
+
+    class Factory(
+        private val serverRepository: ServerRepository,
+        private val serverManager: ServerManager,
+        private val box64CacheDir: File?,
+        private val onEngineFlagsChanged: (Boolean, Boolean) -> Unit,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return ConfigViewModel(
+                serverRepository = serverRepository,
+                serverManager = serverManager,
+                box64CacheDir = box64CacheDir,
+                onEngineFlagsChanged = onEngineFlagsChanged,
+            ) as T
+        }
+    }
+}

@@ -114,7 +114,14 @@ class BedrockVanillaAdapter(
             activeStopRequested = false
             activeStartedAtMs = nowEpochMs()
             activeOnlinePlayers = 0
-            activeMaxPlayers = 10
+            activeMaxPlayers = kotlinx.coroutines.withContext(ioDispatcher) {
+                val propsFile = File(serverDir, "server.properties")
+                com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore.readFile(propsFile)["max-players"]
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.coerceAtLeast(1)
+                    ?: 10
+            }
             _state.value = ServerState.Starting
 
             val handle = runtimeEngine.launch(spec)

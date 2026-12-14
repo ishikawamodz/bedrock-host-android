@@ -1,18 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Bedrock Host</string>
-    <string name="host_engine_badge">BDS • arm64-v8a</string>
-    <string name="host_shell_subtitle">Dedicated Bedrock hosting scaffold ready for runtime provisioning.</string>
-    <string name="spec_abi_label">Target ABI</string>
-    <string name="spec_abi_value">arm64-v8a</string>
-    <string name="spec_ipv4_port_label">Default IPv4 UDP</string>
-    <string name="spec_ipv4_port_value">19132</string>
-    <string name="spec_ipv6_port_label">Default IPv6 UDP</string>
-    <string name="spec_ipv6_port_value">19133</string>
-    <string name="spec_runtime_label">Runtime Bridge</string>
-    <string name="spec_runtime_value">PRoot + Box64 v0.4.4</string>
-    <string name="spec_transport_label">Transport Modes</string>
-    <string name="spec_transport_value">LAN / Forward / Playit</string>
     <string name="notification_channel_name">Bedrock Server Hosting</string>
     <string name="notification_channel_description">Keeps the active Minecraft Bedrock Dedicated Server running in the background.</string>
     <string name="notification_status_starting">Starting server…</string>
