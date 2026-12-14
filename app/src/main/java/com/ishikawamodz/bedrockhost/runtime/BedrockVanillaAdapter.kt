@@ -59,7 +59,13 @@ class BedrockVanillaAdapter(
         private val LIVE_LOCKED_WORLD_DB_REGEX = Regex("""^worlds/[^/]+/db(?:/.*)?$""")
 
         private val ERROR_LINE_PATTERNS = listOf(
-            "error",
+            "[error]",
+            " error]",
+            "error:",
+            "error while loading",
+            "fatal:",
+            "crashreporter",
+            "sigabrt",
             "proot error:",
             "sigsegv",
             "segmentation fault",

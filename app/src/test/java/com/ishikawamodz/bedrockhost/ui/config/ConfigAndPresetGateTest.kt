@@ -153,7 +153,7 @@ class ConfigAndPresetGateTest {
     }
 
     @Test
-    fun `FAST preset warning gate requires explicit confirmation before switching preset`() = runTest {
+    fun `Box64Preset switches immediately between Default and Safe and Clear DynaCache empties cache`() = runTest {
         val serversRoot = tempFolder.newFolder("servers-preset")
         val cacheDir = tempFolder.newFolder("box64_cache_preset")
         val staleCacheFile = File(cacheDir, "block_01.bin").apply { writeText("cached") }
@@ -178,31 +178,19 @@ class ConfigAndPresetGateTest {
         advanceUntilIdle()
 
         assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
+        assertEquals("Default", vm.uiState.value.selectedServer?.box64Preset?.displayName)
 
-        // Requesting FAST opens warning without switching immediately
-        vm.requestBox64Preset(Box64Preset.FAST)
-        advanceUntilIdle()
-        assertTrue(vm.uiState.value.showFastPresetWarning)
-        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
-
-        // Dismissing keeps previous preset
-        vm.dismissFastPresetWarning()
-        advanceUntilIdle()
-        assertFalse(vm.uiState.value.showFastPresetWarning)
-        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
-
-        // Confirming switches to FAST
-        vm.requestBox64Preset(Box64Preset.FAST)
-        vm.confirmFastPreset()
-        advanceUntilIdle()
-        assertFalse(vm.uiState.value.showFastPresetWarning)
-        assertEquals(Box64Preset.FAST, repo.snapshot.first().selectedServer?.box64Preset)
-
-        // Switching to SAFE needs no warning gate
+        // Switching to SAFE commits immediately without dialog gate
         vm.requestBox64Preset(Box64Preset.SAFE)
         advanceUntilIdle()
-        assertFalse(vm.uiState.value.showFastPresetWarning)
         assertEquals(Box64Preset.SAFE, repo.snapshot.first().selectedServer?.box64Preset)
+        assertEquals(Box64Preset.SAFE, vm.uiState.value.selectedServer?.box64Preset)
+
+        // Switching back to BALANCED ("Default") commits immediately
+        vm.requestBox64Preset(Box64Preset.BALANCED)
+        advanceUntilIdle()
+        assertEquals(Box64Preset.BALANCED, repo.snapshot.first().selectedServer?.box64Preset)
+        assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
 
         // Manual Clear DynaCache removes cache files and resets byte counter
         assertTrue(staleCacheFile.exists())

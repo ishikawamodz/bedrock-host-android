@@ -2,6 +2,7 @@ package com.ishikawamodz.bedrockhost.data
 
 import com.ishikawamodz.bedrockhost.bds.PlayerConfigStore
 import com.ishikawamodz.bedrockhost.bds.PlayerPermissionLevel
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.service.ConsoleRingBuffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -140,5 +141,32 @@ class ServerRepositoryAndPlayersStoreTest {
         assertEquals(null, cleared.lastSelfCheckOutput)
         assertEquals(null, cleared.lastSelfCheckSucceeded)
         assertFalse(cleared.lastSelfCheckDegradedNoSeccomp)
+    }
+
+    @Test
+    fun `DataStoreHostStateStore JSON coerces legacy FAST box64Preset cleanly to BALANCED`() {
+        val legacyJson = """
+            {
+              "servers": [
+                {
+                  "id": "srv-legacy",
+                  "name": "Legacy World",
+                  "type": "BEDROCK_VANILLA",
+                  "serverVersion": "1.21.90.3",
+                  "ipv4Port": 19132,
+                  "ipv6Port": 19133,
+                  "networkMode": "LAN_ONLY",
+                  "box64Preset": "FAST",
+                  "createdAtEpochMs": 1000
+                }
+              ],
+              "selectedServerId": "srv-legacy"
+            }
+        """.trimIndent()
+
+        val decoded = DataStoreHostStateStore.JSON.decodeFromString<HostStoreSnapshot>(legacyJson)
+        assertEquals(1, decoded.servers.size)
+        assertEquals(Box64Preset.BALANCED, decoded.servers.single().box64Preset)
+        assertEquals("Default", decoded.servers.single().box64Preset.displayName)
     }
 }

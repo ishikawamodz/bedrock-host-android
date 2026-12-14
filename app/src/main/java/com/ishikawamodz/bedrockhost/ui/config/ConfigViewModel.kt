@@ -63,7 +63,6 @@ data class ConfigUiState(
     val hasUnsavedChanges: Boolean = false,
     val rawValidationError: String? = null,
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
-    val showFastPresetWarning: Boolean = false,
     val dynaCacheSizeBytes: Long = 0L,
 )
 
@@ -76,7 +75,6 @@ private data class ConfigLocalState(
     val hasUnsavedChanges: Boolean = false,
     val rawValidationError: String? = null,
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
-    val showFastPresetWarning: Boolean = false,
     val dynaCacheSizeBytes: Long = 0L,
 )
 
@@ -117,7 +115,6 @@ class ConfigViewModel(
             hasUnsavedChanges = if (isLoadedForSelected) local.hasUnsavedChanges else false,
             rawValidationError = if (isLoadedForSelected) local.rawValidationError else null,
             vanillaSafePreview = if (isLoadedForSelected) local.vanillaSafePreview else VanillaSafeDiffPreviewState(),
-            showFastPresetWarning = local.showFastPresetWarning,
             dynaCacheSizeBytes = local.dynaCacheSizeBytes,
         )
     }.stateIn(
@@ -362,21 +359,7 @@ class ConfigViewModel(
     fun requestBox64Preset(preset: Box64Preset) {
         val server = uiState.value.selectedServer ?: return
         if (server.box64Preset == preset) return
-        if (preset.requiresDataLossWarning) {
-            localState.update { it.copy(showFastPresetWarning = true) }
-            return
-        }
         commitBox64Preset(server.id, preset)
-    }
-
-    fun dismissFastPresetWarning() {
-        localState.update { it.copy(showFastPresetWarning = false) }
-    }
-
-    fun confirmFastPreset() {
-        val server = uiState.value.selectedServer ?: return
-        localState.update { it.copy(showFastPresetWarning = false) }
-        commitBox64Preset(server.id, Box64Preset.FAST)
     }
 
     private fun commitBox64Preset(serverId: String, preset: Box64Preset) {

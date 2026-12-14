@@ -6,6 +6,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
@@ -133,7 +134,7 @@ data class DashboardUiState(
         get() = formatServerSubtitle(
             serverVersion = selectedServer?.serverVersion,
             bdsBinaryInstalled = bdsBinaryInstalled,
-            presetDisplayName = selectedServer?.box64Preset?.displayName ?: "Balanced",
+            presetDisplayName = selectedServer?.box64Preset?.displayName ?: Box64Preset.BALANCED.displayName,
         )
 
     val statusKind: DashboardStatusKind

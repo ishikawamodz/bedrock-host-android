@@ -213,6 +213,10 @@ class ProotRuntimeEngine(
     val fakeProcStatFile: File get() = File(fakeProcDir, "stat")
     val fakeProcLoadavgFile: File get() = File(fakeProcDir, "loadavg")
     val fakeProcUptimeFile: File get() = File(fakeProcDir, "uptime")
+    val fakeSysCpuDir: File get() = File(runtimeRootDir, "fake_sys_cpu")
+    val fakeSysCpuPossibleFile: File get() = File(fakeSysCpuDir, "possible")
+    val fakeSysCpuOnlineFile: File get() = File(fakeSysCpuDir, "online")
+    val fakeSysCpuPresentFile: File get() = File(fakeSysCpuDir, "present")
     val prootTmpDir: File get() = File(cacheDir, "proot_tmp")
     val box64CacheDir: File get() = File(cacheDir, "box64_cache")
     val playitBinary: File get() = File(runtimeRootDir, "playit/playitd")
@@ -243,6 +247,7 @@ class ProotRuntimeEngine(
         prootTmpDir.mkdirs()
         box64CacheDir.mkdirs()
         fakeProcDir.mkdirs()
+        fakeSysCpuDir.mkdirs()
 
         val rootfsServer = File(rootfsDir, "server").apply { mkdirs() }
         val rootfsBox64Cache = File(rootfsDir, "box64_cache").apply { mkdirs() }
@@ -251,6 +256,7 @@ class ProotRuntimeEngine(
         File(rootfsDir, "proc").mkdirs()
         File(rootfsDir, "dev").mkdirs()
         val rootfsDevShm = File(rootfsDir, "dev/shm").apply { mkdirs() }
+        val rootfsSysCpu = File(rootfsDir, "sys/devices/system/cpu").apply { mkdirs() }
         check(rootfsServer.isDirectory && rootfsBox64Cache.isDirectory) {
             "Failed to prepare rootfs runtime directories"
         }
@@ -327,6 +333,23 @@ class ProotRuntimeEngine(
         val idleSec = uptimeSec * cores
         fakeProcUptimeFile.writeText("$uptimeSec.00 $idleSec.00\n", StandardCharsets.UTF_8)
         posixOps.chmod(fakeProcUptimeFile.absolutePath, MODE_FILE_PLAIN)
+
+        val cpuRangeContent = if (cores > 1) "0-${cores - 1}\n" else "0\n"
+        listOf(
+            fakeSysCpuPossibleFile to File(rootfsSysCpu, "possible"),
+            fakeSysCpuOnlineFile to File(rootfsSysCpu, "online"),
+            fakeSysCpuPresentFile to File(rootfsSysCpu, "present"),
+        ).forEach { (hostFakeFile, guestMountpoint) ->
+            hostFakeFile.writeText(cpuRangeContent, StandardCharsets.UTF_8)
+            posixOps.chmod(hostFakeFile.absolutePath, MODE_FILE_PLAIN)
+            if (Files.isSymbolicLink(guestMountpoint.toPath())) {
+                guestMountpoint.delete()
+            }
+            if (!guestMountpoint.isFile) {
+                guestMountpoint.writeText("", StandardCharsets.UTF_8)
+                posixOps.chmod(guestMountpoint.absolutePath, MODE_FILE_PLAIN)
+            }
+        }
     }
 
     fun buildProotCommand(
@@ -365,6 +388,12 @@ class ProotRuntimeEngine(
             "${fakeProcLoadavgFile.absolutePath}:/proc/loadavg",
             "-b",
             "${fakeProcUptimeFile.absolutePath}:/proc/uptime",
+            "-b",
+            "${fakeSysCpuPossibleFile.absolutePath}:/sys/devices/system/cpu/possible",
+            "-b",
+            "${fakeSysCpuOnlineFile.absolutePath}:/sys/devices/system/cpu/online",
+            "-b",
+            "${fakeSysCpuPresentFile.absolutePath}:/sys/devices/system/cpu/present",
             "-b",
             "/dev/urandom:/dev/urandom",
             "-b",

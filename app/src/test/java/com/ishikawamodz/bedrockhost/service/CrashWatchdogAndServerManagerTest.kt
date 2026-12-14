@@ -403,7 +403,7 @@ class CrashWatchdogAndServerManagerTest {
             manager.startServer(srv, dir.absolutePath)
             kotlinx.coroutines.delay(50L)
             assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNACACHE"])
-            assertEquals("2", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_BIGBLOCK"])
+            assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_BIGBLOCK"])
             manager.stopServer()
             manager.shutdown()
         }
@@ -520,4 +520,53 @@ class CrashWatchdogAndServerManagerTest {
             assertTrue(timeoutRes.isFailure)
             assertTrue(timeoutAdapter.state.value is ServerState.Failed)
         }
+
+    @Test
+    fun `BedrockVanillaAdapter isErrorOutputLine avoids false positives on errorMessage and catches real errors`() {
+        assertFalse(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "[2026-12-14 01:00:00:000 INFO] NetherNet status: errorMessage=(null)",
+            ),
+        )
+        assertFalse(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "[2026-12-14 01:00:00:000 INFO] Server started.",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "error while loading shared libraries: libstdc++.so.6: cannot open shared object file",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "[ERROR] Failed to bind port",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "[2026-12-14 01:00:00:000 ERROR] Failed to bind port",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "proot error: seccomp",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "FATAL: Unhandled exception",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "CrashReporter: generating dump",
+            ),
+        )
+        assertTrue(
+            BedrockVanillaAdapter.isErrorOutputLine(
+                "Received SIGABRT",
+            ),
+        )
+    }
 }

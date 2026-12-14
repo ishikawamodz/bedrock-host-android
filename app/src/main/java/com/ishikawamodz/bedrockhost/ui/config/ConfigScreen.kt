@@ -15,14 +15,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -96,8 +94,6 @@ fun ConfigScreen(
         onDismissVanillaSafePreview = viewModel::dismissVanillaSafePreview,
         onConfirmApplyVanillaSafe = viewModel::confirmApplyVanillaSafe,
         onRequestBox64Preset = viewModel::requestBox64Preset,
-        onDismissFastPresetWarning = viewModel::dismissFastPresetWarning,
-        onConfirmFastPreset = viewModel::confirmFastPreset,
         onSetDynaCacheEnabled = viewModel::setDynaCacheEnabled,
         onSetDynarecPause = viewModel::setDynarecPause,
         onSetLink2SymlinkEnabled = viewModel::setLink2SymlinkEnabled,
@@ -122,8 +118,6 @@ fun ConfigScreenContent(
     onDismissVanillaSafePreview: () -> Unit,
     onConfirmApplyVanillaSafe: () -> Unit,
     onRequestBox64Preset: (Box64Preset) -> Unit,
-    onDismissFastPresetWarning: () -> Unit,
-    onConfirmFastPreset: () -> Unit,
     onSetDynaCacheEnabled: (Boolean) -> Unit,
     onSetDynarecPause: (Boolean) -> Unit,
     onSetLink2SymlinkEnabled: (Boolean) -> Unit,
@@ -198,13 +192,6 @@ fun ConfigScreenContent(
                 onConfirmApply = onConfirmApplyVanillaSafe,
             )
         }
-    }
-
-    if (state.showFastPresetWarning) {
-        FastPresetWarningDialog(
-            onConfirm = onConfirmFastPreset,
-            onDismiss = onDismissFastPresetWarning,
-        )
     }
 }
 
@@ -614,11 +601,7 @@ private fun EngineBox64Section(
                         color = if (selected) BedrockColors.GraphiteElevated else BedrockColors.GraphiteBase,
                         border = BorderStroke(
                             1.dp,
-                            when {
-                                selected && preset.requiresDataLossWarning -> BedrockColors.StatusWarning
-                                selected -> BedrockColors.CobaltAccent
-                                else -> BedrockColors.GraphiteBorder
-                            },
+                            if (selected) BedrockColors.CobaltAccent else BedrockColors.GraphiteBorder,
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -647,22 +630,17 @@ private fun EngineBox64Section(
                                     )
                                     if (preset == Box64Preset.BALANCED) {
                                         StatusPill(
-                                            text = "Default",
+                                            text = "Recommended",
                                             containerColor = BedrockColors.CobaltMuted,
                                             borderColor = BedrockColors.CobaltAccent,
-                                        )
-                                    } else if (preset.requiresDataLossWarning) {
-                                        StatusPill(
-                                            text = "Risky",
-                                            containerColor = BedrockColors.StatusErrorContainer,
-                                            borderColor = BedrockColors.StatusError,
                                         )
                                     }
                                 }
                                 val desc = when (preset) {
-                                    Box64Preset.BALANCED -> "BIGBLOCK=2, STRONGMEM=1, WEAKBARRIER=1, DynaCache on"
-                                    Box64Preset.FAST -> "BIGBLOCK=3, STRONGMEM=0 — highest speed, chunk corruption risk"
-                                    Box64Preset.SAFE -> "BIGBLOCK=0, STRONGMEM=2, SAFEFLAGS=2, DynaCache off"
+                                    Box64Preset.BALANCED ->
+                                        "Fastest safe — BIGBLOCK=1, STRONGMEM=2, WEAKBARRIER=1, DynaCache on"
+                                    Box64Preset.SAFE ->
+                                        "Fallback recovery — BIGBLOCK=0, STRONGMEM=2, CALLRET=0, DynaCache off"
                                 }
                                 Text(
                                     text = desc,
@@ -756,46 +734,6 @@ private fun EngineBox64Section(
             }
         }
     }
-}
-
-@Composable
-fun FastPresetWarningDialog(
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = BedrockColors.GraphiteSurface,
-        title = {
-            Text(
-                text = "Enable Fast (Experimental) Preset?",
-                color = BedrockColors.StatusWarning,
-            )
-        },
-        text = {
-            Text(
-                "Fast mode disables ARM64 strong-memory emulation (BOX64_DYNAREC_STRONGMEM=0) and raises BIGBLOCK=3.\n\n" +
-                    "WARNING: On multi-threaded BDS worlds this can cause race conditions, crashes, or silent world/chunk data loss. Back up worlds/ before using.",
-                color = BedrockColors.TextPrimary,
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BedrockColors.StatusErrorContainer,
-                    contentColor = BedrockColors.TextPrimary,
-                ),
-            ) {
-                Text("Enable Fast (Risk Data Loss)")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Keep Current Preset")
-            }
-        },
-    )
 }
 
 @Composable
