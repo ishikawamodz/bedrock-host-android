@@ -13,4 +13,11 @@
     <string name="spec_runtime_value">PRoot + Box64 v0.4.4</string>
     <string name="spec_transport_label">Transport Modes</string>
     <string name="spec_transport_value">LAN / Forward / Playit</string>
+    <string name="notification_channel_name">Bedrock Server Hosting</string>
+    <string name="notification_channel_description">Keeps the active Minecraft Bedrock Dedicated Server running in the background.</string>
+    <string name="notification_status_starting">Starting server…</string>
+    <string name="notification_status_running">%1$d/%2$d players • Port %3$d</string>
+    <string name="notification_status_stopping">Stopping and saving world…</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="special_use_fgs_subtype">Persistent local Minecraft Bedrock Dedicated Server hosting with background network tunnel.</string>
 </resources>
