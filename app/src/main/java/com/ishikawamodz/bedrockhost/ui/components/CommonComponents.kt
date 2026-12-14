@@ -8,15 +8,19 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -33,8 +37,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
@@ -61,6 +68,7 @@ fun StatusPill(
             style = BedrockNumericStyles.labelNumeric,
             color = textColor,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
@@ -72,6 +80,8 @@ fun SectionCard(
     modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.surface,
     borderColor: Color = MaterialTheme.colorScheme.outline,
+    contentPadding: PaddingValues = PaddingValues(16.dp),
+    verticalSpacing: Dp = 10.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Card(
@@ -83,8 +93,8 @@ fun SectionCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(contentPadding),
+            verticalArrangement = Arrangement.spacedBy(verticalSpacing),
             content = content,
         )
     }
@@ -103,7 +113,7 @@ fun CopyAddressPill(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
-        color = BedrockColors.GraphiteElevated,
+        color = BedrockColors.GraphiteSurface,
         border = BorderStroke(1.dp, BedrockColors.GraphiteBorder),
     ) {
         Row(
@@ -126,15 +136,20 @@ fun CopyAddressPill(
                 )
                 Text(
                     text = addressText,
-                    style = BedrockNumericStyles.titleNumeric,
+                    style = BedrockNumericStyles.bodyNumeric.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(10.dp))
             FilledTonalButton(
                 onClick = onCopyClick,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = BedrockColors.CobaltMuted,
                     contentColor = BedrockColors.TextPrimary,
@@ -145,8 +160,77 @@ fun CopyAddressPill(
                     contentDescription = "Copy Address",
                     modifier = Modifier.size(16.dp),
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(text = "Copy Address")
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Copy",
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun CompactInlineBanner(
+    title: String,
+    subtitle: String? = null,
+    accentColor: Color,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = BedrockColors.GraphiteSurface,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(accentColor, CircleShape),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = BedrockColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (actionLabel != null && onAction != null) {
+                TextButton(
+                    onClick = onAction,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = actionLabel,
+                        color = accentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -209,11 +293,21 @@ fun ActionBanner(
                     onClick = onPrimaryAction,
                     border = BorderStroke(1.dp, borderColor),
                 ) {
-                    Text(text = primaryActionLabel, color = BedrockColors.TextPrimary)
+                    Text(
+                        text = primaryActionLabel,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
                 if (secondaryActionLabel != null && onSecondaryAction != null) {
                     TextButton(onClick = onSecondaryAction) {
-                        Text(text = secondaryActionLabel, color = BedrockColors.TextSecondary)
+                        Text(
+                            text = secondaryActionLabel,
+                            color = BedrockColors.TextSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }

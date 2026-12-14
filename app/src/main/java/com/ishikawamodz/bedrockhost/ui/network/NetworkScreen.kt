@@ -47,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
+import com.ishikawamodz.bedrockhost.network.NetworkAddressClassifier
 import com.ishikawamodz.bedrockhost.network.PlayitTunnelMode
 import com.ishikawamodz.bedrockhost.ui.components.ActionBanner
 import com.ishikawamodz.bedrockhost.ui.components.SectionCard
@@ -138,6 +139,7 @@ fun NetworkScreenContent(
 ) {
     val activeMode = state.selectedServer?.networkMode ?: NetworkMode.LAN_ONLY
     val port = state.selectedServer?.ipv4Port ?: 19132
+    val networkPresentation = NetworkAddressClassifier.describeActiveNetwork(state.activeNetwork, port)
 
     LazyColumn(
         modifier = modifier
@@ -154,10 +156,17 @@ fun NetworkScreenContent(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "Active Wi-Fi IPv4: ${state.lanIpv4 ?: "Not connected"} • Port $port",
+                    text = networkPresentation.summaryLine,
                     style = BedrockNumericStyles.labelNumeric,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                networkPresentation.advisoryNote?.let { advisory ->
+                    Text(
+                        text = advisory,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.StatusWarning,
+                    )
+                }
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     val modes = listOf(
                         NetworkMode.LAN_ONLY to "LAN Only",
@@ -173,7 +182,11 @@ fun NetworkScreenContent(
                                 count = modes.size,
                             ),
                         ) {
-                            Text(label)
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -190,7 +203,11 @@ fun NetworkScreenContent(
                             color = BedrockColors.TextPrimary,
                         )
                         Text(
-                            text = "Devices on the same Wi-Fi network can join directly via ${state.lanIpv4 ?: "<Wi-Fi IP>"}:$port. No router port forwarding or external tunnel daemon is used.",
+                            text = if (networkPresentation.isWifiLanReady) {
+                                "Devices on the same Wi-Fi network can join directly via ${state.activeNetwork.ipv4}:$port. No router port forwarding or external tunnel daemon is used."
+                            } else {
+                                "LAN Only hosting requires a standard Wi-Fi connection. Switch to Wi-Fi for local LAN play, or select Playit.gg to host over cellular/CGNAT."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = BedrockColors.TextSecondary,
                         )
@@ -209,9 +226,14 @@ fun NetworkScreenContent(
                             style = MaterialTheme.typography.titleMedium,
                             color = BedrockColors.TextPrimary,
                         )
+                        val routerTarget = if (networkPresentation.isWifiLanReady) {
+                            state.activeNetwork.ipv4
+                        } else {
+                            "connect Wi-Fi & set static DHCP"
+                        }
                         Text(
                             text = "• Mode applies transport=nethernet & server-port=$port.\n" +
-                                "• Forward BOTH TCP $port (/v1/join signaling) and UDP $port on your router to your phone's DHCP-reserved LAN IP (${state.lanIpv4 ?: "set static DHCP"}).\n" +
+                                "• Forward BOTH TCP $port (/v1/join signaling) and UDP $port on your router to your phone's DHCP-reserved LAN IP ($routerTarget).\n" +
                                 "• Leave server-udp-ports unset by default unless you map a custom external UDP port range.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = BedrockColors.TextSecondary,
@@ -224,13 +246,14 @@ fun NetworkScreenContent(
                     SectionCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = "Local /v1/join Endpoint",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = BedrockColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
                             )
                             StatusPill(
                                 text = when {
@@ -260,7 +283,11 @@ fun NetworkScreenContent(
                                 onClick = onProbeLocalJoin,
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Probe /v1/join")
+                                Text(
+                                    text = "Probe /v1/join",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                             Button(
                                 onClick = onCheckPublicReachability,
@@ -274,14 +301,19 @@ fun NetworkScreenContent(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                 }
-                                Text("Check Public IP & Reachability")
+                                Text(
+                                    text = "Check Public IP",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
 
                         state.publicReachabilityReport?.let { report ->
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val localIpKind = if (report.activeNetwork.isWifiLanCapable) "LAN" else "Device"
                             Text(
-                                text = "Public IP: ${report.publicIp ?: "Lookup failed"} • LAN: ${report.lanIp ?: "none"}",
+                                text = "Public IP: ${report.publicIp ?: "Lookup failed"} • $localIpKind: ${report.lanIp ?: "none"}",
                                 style = BedrockNumericStyles.bodyNumeric,
                                 color = BedrockColors.TextPrimary,
                             )
@@ -316,7 +348,11 @@ fun NetworkScreenContent(
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedButton(onClick = onSavePublicAddressOverride) {
-                                Text("Save")
+                                Text(
+                                    text = "Save",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                     }
@@ -447,13 +483,14 @@ fun NetworkScreenContent(
                     SectionCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = "Headless playit.toml Secret (--secret-path)",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = BedrockColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
                             )
                             StatusPill(
                                 text = if (state.playitSecretConfigured) "0600 Set" else "Missing",
@@ -482,11 +519,19 @@ fun NetworkScreenContent(
                                 enabled = state.playitSecretDraft.isNotBlank(),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Save Secret (0600)")
+                                Text(
+                                    text = "Save Secret (0600)",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                             if (state.playitSecretConfigured) {
                                 OutlinedButton(onClick = onClearPlayitSecret) {
-                                    Text("Clear")
+                                    Text(
+                                        text = "Clear",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                             }
                         }
@@ -505,7 +550,11 @@ fun NetworkScreenContent(
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedButton(onClick = onSavePlayitPublicAddress) {
-                                Text("Save")
+                                Text(
+                                    text = "Save",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                     }

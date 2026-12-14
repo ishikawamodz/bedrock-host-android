@@ -9,6 +9,8 @@ import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.data.ServerRepository
 import com.ishikawamodz.bedrockhost.data.ServerSettings
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkInfo
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkTransport
 import com.ishikawamodz.bedrockhost.network.FixedUdpMapping
 import com.ishikawamodz.bedrockhost.network.JoinEndpointHealth
 import com.ishikawamodz.bedrockhost.network.NetherNetConfigValidator
@@ -41,6 +43,7 @@ data class NetworkUiState(
     val selectedServer: ServerInstance? = null,
     val serverSettings: ServerSettings = ServerSettings(),
     val lanIpv4: String? = null,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
     val acceptingClientsObserved: Boolean = false,
     val joinEndpointHealth: JoinEndpointHealth? = null,
     val publicReachabilityReport: PublicReachabilityReport? = null,
@@ -62,6 +65,7 @@ data class NetworkUiState(
 
 private data class NetworkLocalState(
     val lanIpv4: String? = null,
+    val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
     val joinEndpointHealth: JoinEndpointHealth? = null,
     val publicReachabilityReport: PublicReachabilityReport? = null,
     val isCheckingReachability: Boolean = false,
@@ -110,6 +114,7 @@ class NetworkViewModel(
             selectedServer = selected,
             serverSettings = settings,
             lanIpv4 = local.lanIpv4,
+            activeNetwork = local.activeNetwork,
             acceptingClientsObserved = acceptingClients,
             joinEndpointHealth = local.joinEndpointHealth,
             publicReachabilityReport = local.publicReachabilityReport,
@@ -139,9 +144,10 @@ class NetworkViewModel(
         val selected = currentUi.selectedServer ?: return
         val settings = currentUi.serverSettings
         viewModelScope.launch {
-            val lanIp = withContext(Dispatchers.IO) {
-                networkDiagnosticsManager.checkLanIpv4Drift(null).currentLanIp
+            val activeNet = withContext(Dispatchers.IO) {
+                networkDiagnosticsManager.getActiveNetworkInfo()
             }
+            val lanIp = activeNet.ipv4
             val playitReady = withContext(Dispatchers.IO) {
                 playitTunnelManager.playitBinary.isFile
             }
@@ -157,11 +163,14 @@ class NetworkViewModel(
             val rehydrate = prev.hydratedForServerId != selected.id
             localState.value = prev.copy(
                 lanIpv4 = lanIp,
+                activeNetwork = activeNet,
                 joinEndpointHealth = joinHealth,
                 playitBinaryInstalled = playitReady,
                 playitSecretConfigured = secretConfigured,
                 fixedUdpIpDraft = if (rehydrate) {
-                    settings.fixedUdpIpLiteral.ifBlank { lanIp.orEmpty() }
+                    settings.fixedUdpIpLiteral.ifBlank {
+                        if (activeNet.isWifiLanCapable) lanIp.orEmpty() else ""
+                    }
                 } else {
                     prev.fixedUdpIpDraft
                 },
@@ -341,6 +350,7 @@ class NetworkViewModel(
             localState.value = localState.value.copy(
                 isCheckingReachability = false,
                 lanIpv4 = report.lanIp ?: localState.value.lanIpv4,
+                activeNetwork = report.activeNetwork,
                 joinEndpointHealth = report.localJoinHealth,
                 publicReachabilityReport = report,
             )
@@ -436,7 +446,7 @@ class NetworkViewModel(
         val lanIp = state.lanIpv4
         if (lanIp.isNullOrBlank()) {
             localState.value = localState.value.copy(
-                playitDualValidationError = "Active Wi-Fi IPv4 required for dual-tunnel server-udp-ports",
+                playitDualValidationError = "Active local IPv4 required for dual-tunnel server-udp-ports",
             )
             return
         }

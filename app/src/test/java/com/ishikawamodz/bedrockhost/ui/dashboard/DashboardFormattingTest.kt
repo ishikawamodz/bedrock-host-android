@@ -1,0 +1,98 @@
+package com.ishikawamodz.bedrockhost.ui.dashboard
+
+import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.NetworkMode
+import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.data.ServerSettings
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkInfo
+import com.ishikawamodz.bedrockhost.network.ActiveNetworkTransport
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class DashboardFormattingTest {
+
+    @Test
+    fun `formatServerSubtitle formats uninstalled, installed, and versioned labels cleanly`() {
+        assertEquals(
+            "No BDS installed • Balanced",
+            formatServerSubtitle(
+                serverVersion = null,
+                bdsBinaryInstalled = false,
+                presetDisplayName = "Balanced",
+            ),
+        )
+        assertEquals(
+            "No BDS installed • Balanced",
+            formatServerSubtitle(
+                serverVersion = "",
+                bdsBinaryInstalled = false,
+                presetDisplayName = "Balanced",
+            ),
+        )
+        assertEquals(
+            "BDS 1.21.90.3 • Balanced",
+            formatServerSubtitle(
+                serverVersion = "1.21.90.3",
+                bdsBinaryInstalled = true,
+                presetDisplayName = "Balanced",
+            ),
+        )
+        assertEquals(
+            "BDS installed • Safe",
+            formatServerSubtitle(
+                serverVersion = "",
+                bdsBinaryInstalled = true,
+                presetDisplayName = "Safe",
+            ),
+        )
+    }
+
+    @Test
+    fun `DashboardUiState derives transport-aware address subtitles and copy targets`() {
+        val baseServer = ServerInstance(
+            id = "srv-1",
+            name = "Survival",
+            ipv4Port = 19132,
+            networkMode = NetworkMode.LAN_ONLY,
+            box64Preset = Box64Preset.BALANCED,
+            createdAtEpochMs = 1_000L,
+        )
+
+        val wifiLan = DashboardUiState(
+            selectedServer = baseServer,
+            lanIpv4 = "192.168.1.45",
+            activeNetwork = ActiveNetworkInfo("192.168.1.45", ActiveNetworkTransport.WIFI),
+        )
+        assertEquals("192.168.1.45:19132", wifiLan.activeAddress)
+        assertEquals("LAN IPv4 Address", wifiLan.activeAddressSubtitle)
+
+        val cellularLan = DashboardUiState(
+            selectedServer = baseServer,
+            lanIpv4 = "100.84.187.60",
+            activeNetwork = ActiveNetworkInfo("100.84.187.60", ActiveNetworkTransport.CELLULAR),
+        )
+        assertEquals("100.84.187.60:19132", cellularLan.activeAddress)
+        assertEquals("Device IPv4 (Cellular — LAN needs Wi-Fi)", cellularLan.activeAddressSubtitle)
+
+        val pfWifi = DashboardUiState(
+            selectedServer = baseServer.copy(networkMode = NetworkMode.PORT_FORWARD),
+            lanIpv4 = "192.168.1.45",
+            activeNetwork = ActiveNetworkInfo("192.168.1.45", ActiveNetworkTransport.WIFI),
+        )
+        assertEquals("192.168.1.45:19132", pfWifi.activeAddress)
+        assertEquals("LAN IPv4 • Port Forward 19132", pfWifi.activeAddressSubtitle)
+
+        val pfOverride = pfWifi.copy(
+            serverSettings = ServerSettings(publicAddressOverride = "play.example.com"),
+        )
+        assertEquals("play.example.com:19132", pfOverride.activeAddress)
+        assertEquals("Public Address (Port Forward)", pfOverride.activeAddressSubtitle)
+
+        val playitState = DashboardUiState(
+            selectedServer = baseServer.copy(networkMode = NetworkMode.PLAYIT),
+            serverSettings = ServerSettings(playitPublicAddress = "cool-server.gl.at.ply.gg:19132"),
+        )
+        assertEquals("cool-server.gl.at.ply.gg:19132", playitState.activeAddress)
+        assertEquals("Playit Public Tunnel Address", playitState.activeAddressSubtitle)
+    }
+}

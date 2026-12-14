@@ -91,26 +91,39 @@ fun RuntimeSetupContent(
             SectionCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "First-Run Runtime Setup",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
                     )
+                    val badgeText = when {
+                        state.isRuntimeReady -> "Ready"
+                        state.installState is RuntimeInstallState.Error -> "Failed"
+                        else -> "Required"
+                    }
+                    val badgeContainer = when {
+                        state.isRuntimeReady -> BedrockColors.GraphiteElevated
+                        state.installState is RuntimeInstallState.Error -> BedrockColors.StatusErrorContainer
+                        else -> BedrockColors.CobaltMuted
+                    }
+                    val badgeBorder = when {
+                        state.isRuntimeReady -> BedrockColors.StatusOnline
+                        state.installState is RuntimeInstallState.Error -> BedrockColors.StatusError
+                        else -> BedrockColors.CobaltAccent
+                    }
+                    val badgeTextColor = when {
+                        state.isRuntimeReady -> BedrockColors.StatusOnline
+                        else -> BedrockColors.TextPrimary
+                    }
                     StatusPill(
-                        text = if (state.isRuntimeReady) "Verified" else "Required",
-                        containerColor = if (state.isRuntimeReady) {
-                            BedrockColors.GraphiteElevated
-                        } else {
-                            BedrockColors.CobaltMuted
-                        },
-                        borderColor = if (state.isRuntimeReady) {
-                            BedrockColors.StatusOnline
-                        } else {
-                            BedrockColors.CobaltAccent
-                        },
+                        text = badgeText,
+                        containerColor = badgeContainer,
+                        borderColor = badgeBorder,
+                        textColor = badgeTextColor,
                     )
                 }
                 Text(
@@ -305,6 +318,8 @@ private fun ArtifactRow(
             text = status,
             style = BedrockNumericStyles.labelNumeric,
             color = BedrockColors.CobaltAccent,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

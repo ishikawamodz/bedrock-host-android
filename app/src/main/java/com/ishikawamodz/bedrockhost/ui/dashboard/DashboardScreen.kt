@@ -4,7 +4,6 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,6 +40,7 @@ import com.ishikawamodz.bedrockhost.service.KillCause
 import com.ishikawamodz.bedrockhost.service.WatchdogDecision
 import com.ishikawamodz.bedrockhost.ui.components.ActionBanner
 import com.ishikawamodz.bedrockhost.ui.components.BedrockIcons
+import com.ishikawamodz.bedrockhost.ui.components.CompactInlineBanner
 import com.ishikawamodz.bedrockhost.ui.components.CopyAddressPill
 import com.ishikawamodz.bedrockhost.ui.components.SectionCard
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
@@ -54,8 +53,6 @@ fun DashboardScreen(
     viewModel: DashboardViewModel,
     contentPadding: PaddingValues,
     onShowRuntimeSetup: () -> Unit,
-    onOpenDiagnosticsSheet: () -> Unit,
-    onOpenOledMode: () -> Unit,
     onNavigateToVersions: () -> Unit,
     onNavigateToConfig: () -> Unit,
     onNavigateToNetwork: () -> Unit,
@@ -106,11 +103,6 @@ fun DashboardScreen(
                 onShowMessage("Copied ${state.activeAddress}")
             }
         },
-        onOpenOledMode = onOpenOledMode,
-        onOpenDiagnostics = {
-            viewModel.refreshDiagnostics()
-            onOpenDiagnosticsSheet()
-        },
         onShowRuntimeSetup = onShowRuntimeSetup,
         onNavigateToVersions = onNavigateToVersions,
         onOpenNotificationSettings = {
@@ -143,8 +135,6 @@ fun DashboardContent(
     onStopClick: () -> Unit,
     onRestartClick: () -> Unit,
     onCopyAddressClick: () -> Unit,
-    onOpenOledMode: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
     onShowRuntimeSetup: () -> Unit,
     onNavigateToVersions: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
@@ -162,6 +152,20 @@ fun DashboardContent(
     val selected = state.selectedServer
     val activeRunning = state.activeSelectedServerIsRunningOrStarting
 
+    val heroBorderColor = when (state.statusKind) {
+        DashboardStatusKind.ONLINE -> BedrockColors.StatusOnline.copy(alpha = 0.45f)
+        DashboardStatusKind.PREPARING,
+        DashboardStatusKind.STARTING,
+        -> BedrockColors.CobaltAccent.copy(alpha = 0.65f)
+        DashboardStatusKind.FAILED,
+        DashboardStatusKind.CRASH_HALTED,
+        -> BedrockColors.StatusError.copy(alpha = 0.55f)
+        DashboardStatusKind.DEGRADED_NO_SECCOMP,
+        DashboardStatusKind.STOPPING,
+        -> BedrockColors.StatusWarning.copy(alpha = 0.5f)
+        DashboardStatusKind.STOPPED -> BedrockColors.CobaltAccent.copy(alpha = 0.35f)
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -172,43 +176,38 @@ fun DashboardContent(
             top = contentPadding.calculateTopPadding() + 12.dp,
             bottom = contentPadding.calculateBottomPadding() + 24.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!state.isRuntimeReady) {
             item(key = "banner-runtime-setup") {
-                ActionBanner(
-                    title = "Runtime Setup Required",
-                    message = "Download and verify Ubuntu 24.04 ARM64 rootfs + Box64 v0.4.4 to host BDS.",
-                    containerColor = BedrockColors.CobaltMuted.copy(alpha = 0.45f),
-                    borderColor = BedrockColors.CobaltAccent,
-                    primaryActionLabel = "Setup Runtime",
-                    onPrimaryAction = onShowRuntimeSetup,
+                CompactInlineBanner(
+                    title = "Runtime setup required",
+                    subtitle = "Ubuntu rootfs + Box64 v0.4.4 needed",
+                    accentColor = BedrockColors.CobaltAccent,
+                    actionLabel = "Setup",
+                    onAction = onShowRuntimeSetup,
                 )
             }
         } else if (selected != null && !state.bdsBinaryInstalled) {
             item(key = "banner-bds-missing") {
-                ActionBanner(
-                    title = "Bedrock Server Not Installed",
-                    message = "Install an official or archived BDS release into ${selected.name} before starting.",
-                    containerColor = BedrockColors.GraphiteElevated,
-                    borderColor = BedrockColors.StatusWarning,
-                    primaryActionLabel = "Open Versions",
-                    onPrimaryAction = onNavigateToVersions,
+                CompactInlineBanner(
+                    title = "No BDS installed",
+                    subtitle = "Install a Bedrock release into ${selected.name}",
+                    accentColor = BedrockColors.StatusWarning,
+                    actionLabel = "Versions",
+                    onAction = onNavigateToVersions,
                 )
             }
         }
 
         if (!state.notificationsEnabled) {
             item(key = "banner-notifications-disabled") {
-                ActionBanner(
-                    title = "Notifications Disabled",
-                    message = "Android 13+ hides foreground hosting status when notifications are off, increasing background kill risk.",
-                    containerColor = BedrockColors.GraphiteElevated,
-                    borderColor = BedrockColors.StatusWarning,
-                    primaryActionLabel = "Notification Settings",
-                    onPrimaryAction = onOpenNotificationSettings,
-                    secondaryActionLabel = if (onRequestNotificationPermission != null) "Request" else null,
-                    onSecondaryAction = onRequestNotificationPermission,
+                CompactInlineBanner(
+                    title = "Notifications disabled",
+                    subtitle = "Enable to keep foreground hosting visible",
+                    accentColor = BedrockColors.StatusWarning,
+                    actionLabel = if (onRequestNotificationPermission != null) "Enable" else "Settings",
+                    onAction = onRequestNotificationPermission ?: onOpenNotificationSettings,
                 )
             }
         }
@@ -278,7 +277,12 @@ fun DashboardContent(
         }
 
         item(key = "server-control-card") {
-            SectionCard {
+            SectionCard(
+                containerColor = BedrockColors.GraphiteElevated,
+                borderColor = heroBorderColor,
+                contentPadding = PaddingValues(18.dp),
+                verticalSpacing = 14.dp,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -293,10 +297,8 @@ fun DashboardContent(
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
-                        val versionTag = selected?.serverVersion?.takeIf { it.isNotBlank() }
-                            ?: if (state.bdsBinaryInstalled) "installed" else "no BDS installed"
                         Text(
-                            text = "BDS $versionTag • ${selected?.box64Preset?.displayName ?: "Balanced"}",
+                            text = state.serverSubtitle,
                             style = BedrockNumericStyles.labelNumeric,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -363,14 +365,14 @@ fun DashboardContent(
                                     if (state.runtimeState.acceptingClients) {
                                         StatusPill(
                                             text = "Accepting Clients",
-                                            containerColor = BedrockColors.GraphiteElevated,
+                                            containerColor = BedrockColors.GraphiteBase,
                                             borderColor = BedrockColors.StatusOnline,
                                         )
                                     }
                                     if (state.runtimeState.signalingReady) {
                                         StatusPill(
                                             text = "Signaling Signed In",
-                                            containerColor = BedrockColors.GraphiteElevated,
+                                            containerColor = BedrockColors.GraphiteBase,
                                             borderColor = BedrockColors.CobaltAccent,
                                         )
                                     }
@@ -398,11 +400,11 @@ fun DashboardContent(
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (activeRunning) {
+                if (activeRunning) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Button(
                             onClick = onStopClick,
                             enabled = state.runtimeState.serverState !is ServerState.Stopping,
@@ -424,6 +426,8 @@ fun DashboardContent(
                                 } else {
                                     "Stop"
                                 },
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                         OutlinedButton(
@@ -437,35 +441,30 @@ fun DashboardContent(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Restart")
-                        }
-                    } else {
-                        Button(
-                            onClick = onStartClick,
-                            enabled = selected != null && !state.anotherServerIsRunning,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = BedrockIcons.Play,
-                                contentDescription = "Start",
-                                modifier = Modifier.size(16.dp),
+                            Text(
+                                text = "Restart",
+                                maxLines = 1,
+                                softWrap = false,
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Start Server")
                         }
                     }
-
-                    OutlinedButton(
-                        onClick = onOpenOledMode,
-                        border = BorderStroke(1.dp, BedrockColors.GraphiteBorder),
+                } else {
+                    Button(
+                        onClick = onStartClick,
+                        enabled = selected != null && !state.anotherServerIsRunning,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(
-                            imageVector = BedrockIcons.OledMoon,
-                            contentDescription = "OLED Mode",
+                            imageVector = BedrockIcons.Play,
+                            contentDescription = "Start",
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("OLED")
+                        Text(
+                            text = "Start Server",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -481,56 +480,6 @@ fun DashboardContent(
 
         item(key = "hardware-telemetry-card") {
             telemetryCard()
-        }
-
-        item(key = "runtime-diagnostics-entry") {
-            SectionCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Runtime & Diagnostics",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    val diag = state.diagnostics
-                    Text(
-                        text = when {
-                            diag == null -> "Unprobed"
-                            diag.isDegradedNoSeccomp -> "No Seccomp"
-                            diag.isHostReady -> "PRoot + Box64 Ready"
-                            else -> "Setup Pending"
-                        },
-                        style = BedrockNumericStyles.labelNumeric,
-                        color = BedrockColors.TextSecondary,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onOpenDiagnostics,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = BedrockIcons.Diagnostics,
-                            contentDescription = "Diagnostics",
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Diagnostics")
-                    }
-                    OutlinedButton(
-                        onClick = onShowRuntimeSetup,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(if (state.isRuntimeReady) "Verify Setup" else "Runtime Setup")
-                    }
-                }
-            }
         }
     }
 }

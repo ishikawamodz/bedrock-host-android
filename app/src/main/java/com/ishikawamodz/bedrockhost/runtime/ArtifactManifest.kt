@@ -54,10 +54,10 @@ object ArtifactManifest {
         id = RuntimeArtifactId.UBUNTU_ROOTFS_ARM64,
         fileName = "ubuntu-24.04-bds-rootfs-arm64.tar.gz",
         version = ROOTFS_VERSION,
-        sha256 = "9037dfb757299dc495c417866e4bcbd0a435b6397fa44ce8c93c7ef67541408d",
+        sha256 = "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf",
         downloadUrl = "${BASE_URL}ubuntu-24.04-bds-rootfs-arm64.tar.gz",
         required = true,
-        expectedSizeBytes = 39_209_292L,
+        expectedSizeBytes = 39_209_280L,
     )
 
     val PLAYIT_DAEMON_ARM64 = RuntimeAssetSpec(
