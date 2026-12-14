@@ -48,6 +48,14 @@ jobs:
             (
               cd "$JNI_DIR"
               grep -E ' (libproot\.so|libproot_loader\.so)$' SHA256SUMS | sha256sum -c -
+              ROOTFS_SHA256=$(awk '$2 == "ubuntu-24.04-bds-rootfs-arm64.tar.gz" {print $1}' SHA256SUMS)
+              PLAYIT_SHA256=$(awk '$2 == "playitd-linux-aarch64" {print $1}' SHA256SUMS)
+              if [ -n "$ROOTFS_SHA256" ]; then
+                echo "ROOTFS_SHA256=$ROOTFS_SHA256" >> "$GITHUB_ENV"
+              fi
+              if [ -n "$PLAYIT_SHA256" ]; then
+                echo "PLAYIT_SHA256=$PLAYIT_SHA256" >> "$GITHUB_ENV"
+              fi
               rm -f SHA256SUMS
             )
             chmod 0755 "$JNI_DIR/libproot.so" "$JNI_DIR/libproot_loader.so"
