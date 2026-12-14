@@ -1,6 +1,17 @@
 package com.ishikawamodz.bedrockhost.runtime
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.archivers.tar.TarConstants
@@ -14,11 +25,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Random
 
 class RuntimeProvisionerAndArchiveTest {
 
@@ -441,5 +454,118 @@ class RuntimeProvisionerAndArchiveTest {
                 posix.chmodCalls.last { it.path == provisioner.playitBinary.absolutePath }.mode,
             )
             assertTrue(provisioner.verifyIntegrity().getOrThrow().playitInstalled)
+        }
+
+    @Test
+    fun `OkHttpArtifactDownloader sets Accept-Encoding identity and hashes raw compressed tar-gz bytes across partial reads`() =
+        runTest {
+            val payloadBytes = ByteArray(140 * 1024).also { Random(42L).nextBytes(it) }
+            val archiveFile = buildTarGz(
+                tempFolder.newFile("chunked-rootfs.tar.gz"),
+                listOf(
+                    TarSpec.Dir("./usr/"),
+                    TarSpec.Dir("./usr/local/"),
+                    TarSpec.Dir("./usr/local/bin/"),
+                    TarSpec.Dir("./usr/lib/"),
+                    TarSpec.Regular("./usr/local/bin/box64", "box64-bin".toByteArray(), mode = 493),
+                    TarSpec.Regular("./usr/lib/payload.bin", payloadBytes, mode = 420),
+                ),
+            )
+            val rawCompressedBytes = archiveFile.readBytes()
+            assertTrue(
+                "Compressed archive should exceed 64 KB buffer to exercise multiple reads",
+                rawCompressedBytes.size > 64 * 1024,
+            )
+            val rawSha256 = ArtifactManifest.sha256Hex(archiveFile)
+
+            val directRequest = OkHttpArtifactDownloader(OkHttpClient())
+                .buildRequest("https://example.com/ubuntu-24.04-bds-rootfs-arm64.tar.gz")
+            assertEquals("identity", directRequest.header("Accept-Encoding"))
+
+            val seenAcceptEncoding = mutableListOf<String?>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    seenAcceptEncoding += req.header("Accept-Encoding")
+                    val chunkedSource = object : Source {
+                        private var offset = 0
+
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            if (offset >= rawCompressedBytes.size) return -1L
+                            val remaining = (rawCompressedBytes.size - offset).toLong()
+                            val toRead = minOf(byteCount, 4097L, remaining).toInt()
+                            sink.write(rawCompressedBytes, offset, toRead)
+                            offset += toRead
+                            return toRead.toLong()
+                        }
+
+                        override fun timeout(): Timeout = Timeout.NONE
+                        override fun close() = Unit
+                    }
+                    val body = object : ResponseBody() {
+                        override fun contentType() = "application/gzip".toMediaType()
+                        override fun contentLength(): Long = rawCompressedBytes.size.toLong()
+                        override fun source(): BufferedSource = chunkedSource.buffer()
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Encoding", "gzip")
+                        .body(body)
+                        .build()
+                }
+                .build()
+
+            val downloader = OkHttpArtifactDownloader(client, Dispatchers.Unconfined)
+            val directOut = ByteArrayOutputStream()
+            val progressMarks = mutableListOf<Long>()
+            downloader.downloadToStream(
+                url = "https://example.com/ubuntu-24.04-bds-rootfs-arm64.tar.gz",
+                onProgress = { read, _ -> progressMarks += read },
+                output = directOut,
+            )
+            val downloadedBytes = directOut.toByteArray()
+            assertEquals(listOf("identity"), seenAcceptEncoding)
+            assertTrue(rawCompressedBytes.contentEquals(downloadedBytes))
+            assertEquals(rawCompressedBytes.size.toLong(), progressMarks.last())
+            val downloadedSha = ArtifactManifest.bytesToHex(
+                MessageDigest.getInstance("SHA-256").digest(downloadedBytes),
+            )
+            assertEquals(rawSha256, downloadedSha)
+
+            // End-to-end RuntimeProvisioner verification with chunked OkHttpArtifactDownloader
+            val filesDir = tempFolder.newFolder("files-identity")
+            val nativeLibDir = tempFolder.newFolder("nativeLibs-identity")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            val rootfsSpec = RuntimeAssetSpec(
+                id = RuntimeArtifactId.UBUNTU_ROOTFS_ARM64,
+                fileName = "ubuntu-24.04-bds-rootfs-arm64.tar.gz",
+                version = "24.04",
+                sha256 = rawSha256,
+                downloadUrl = "https://example.com/ubuntu-24.04-bds-rootfs-arm64.tar.gz",
+                required = true,
+                expectedSizeBytes = rawCompressedBytes.size.toLong(),
+            )
+            val provisioner = RuntimeProvisioner(
+                filesDir = filesDir,
+                nativeLibraryDir = nativeLibDir,
+                downloader = downloader,
+                posixOps = JvmPosixOps(pageSize = 16_384),
+                rootfsSpec = rootfsSpec,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            val installResult = provisioner.ensureInstalled()
+            assertTrue("Expected install success: ${installResult.exceptionOrNull()}", installResult.isSuccess)
+            assertTrue(provisioner.isRuntimeReady())
+            assertTrue(provisioner.rootfsBox64Binary.isFile)
+            assertTrue(
+                payloadBytes.contentEquals(File(provisioner.rootfsDir, "usr/lib/payload.bin").readBytes()),
+            )
+            assertEquals(listOf("identity", "identity"), seenAcceptEncoding)
         }
 }

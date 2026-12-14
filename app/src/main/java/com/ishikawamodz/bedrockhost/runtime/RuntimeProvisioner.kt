@@ -34,16 +34,22 @@ class OkHttpArtifactDownloader(
     private val client: OkHttpClient,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ArtifactDownloader {
+
+    internal fun buildRequest(httpsUrl: String): Request {
+        return Request.Builder()
+            .url(httpsUrl)
+            .header("User-Agent", "bedrock-host-android/1.0")
+            .header("Accept-Encoding", "identity")
+            .build()
+    }
+
     override suspend fun downloadToStream(
         url: String,
         onProgress: (bytesRead: Long, totalBytes: Long?) -> Unit,
         output: OutputStream,
     ) = withContext(ioDispatcher) {
         val httpsUrl = ArtifactManifest.requireHttpsUrl(url)
-        val request = Request.Builder()
-            .url(httpsUrl)
-            .header("User-Agent", "bedrock-host-android/1.0")
-            .build()
+        val request = buildRequest(httpsUrl)
         val call = client.newCall(request)
         try {
             call.execute().use { response ->
@@ -293,6 +299,7 @@ class RuntimeProvisioner(
                     }
 
                     override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (len <= 0) return
                         digest.update(b, off, len)
                         fileOut.write(b, off, len)
                     }
@@ -317,6 +324,7 @@ class RuntimeProvisioner(
                     },
                     output = hashingOut,
                 )
+                hashingOut.flush()
                 fileOut.fd.sync()
             }
 

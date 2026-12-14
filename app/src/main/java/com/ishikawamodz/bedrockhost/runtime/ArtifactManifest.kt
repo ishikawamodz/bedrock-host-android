@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.runtime
 
+import com.ishikawamodz.bedrockhost.BuildConfig
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -54,7 +55,7 @@ object ArtifactManifest {
         id = RuntimeArtifactId.UBUNTU_ROOTFS_ARM64,
         fileName = "ubuntu-24.04-bds-rootfs-arm64.tar.gz",
         version = ROOTFS_VERSION,
-        sha256 = "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf",
+        sha256 = BuildConfig.ROOTFS_SHA256,
         downloadUrl = "${BASE_URL}ubuntu-24.04-bds-rootfs-arm64.tar.gz",
         required = true,
         expectedSizeBytes = 39_209_280L,
@@ -64,7 +65,7 @@ object ArtifactManifest {
         id = RuntimeArtifactId.PLAYIT_DAEMON_ARM64,
         fileName = "playitd-linux-aarch64",
         version = PLAYIT_VERSION,
-        sha256 = "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538",
+        sha256 = BuildConfig.PLAYIT_SHA256,
         downloadUrl = "${BASE_URL}playitd-linux-aarch64",
         required = false,
         expectedSizeBytes = 9_418_952L,
