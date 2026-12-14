@@ -61,10 +61,67 @@ class ServerPathGuard(
                 ch == 'w' || ch == 'W' || ch == 't' || ch == 'T' || ch == 'a' || ch == 'A'
             }
         }
+
+        fun isBlockedRelativePath(relativePath: String): Boolean {
+            if (relativePath.isEmpty()) return false
+            if (relativePath.contains('\u0000') || relativePath.contains('\\')) return true
+            if (WINDOWS_DRIVE_REGEX.matches(relativePath)) return true
+            if (relativePath.startsWith("/") || relativePath.endsWith("/")) return true
+            val segments = relativePath.split('/')
+            if (segments.isEmpty()) return false
+            if (segments[0] in BLOCKED_ROOT_ENTRIES) return true
+            return segments.any { seg ->
+                seg.isEmpty() ||
+                    seg.isBlank() ||
+                    seg == "." ||
+                    seg == ".." ||
+                    seg.startsWith(BLOCKED_HIDDEN_PREFIX)
+            }
+        }
+
+        fun sanitizeDisplayName(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                throw SecurityException("Display name must not be empty")
+            }
+            if (trimmed.length > MAX_DISPLAY_NAME_LENGTH) {
+                throw SecurityException("Display name exceeds $MAX_DISPLAY_NAME_LENGTH characters")
+            }
+            if (trimmed.contains('\u0000')) {
+                throw SecurityException("Display name contains NUL byte")
+            }
+            if (trimmed.contains('/') || trimmed.contains('\\')) {
+                throw SecurityException("Display name contains path separator: $trimmed")
+            }
+            if (trimmed == "." || trimmed == "..") {
+                throw SecurityException("Display name must not be traversal segment: $trimmed")
+            }
+            if (WINDOWS_DRIVE_REGEX.matches(trimmed)) {
+                throw SecurityException("Display name contains drive prefix: $trimmed")
+            }
+            if (trimmed in BLOCKED_ROOT_ENTRIES || trimmed.startsWith(BLOCKED_HIDDEN_PREFIX)) {
+                throw SecurityException("Blocked filename is forbidden: $trimmed")
+            }
+            return trimmed
+        }
     }
 
     val canonicalRootDir: File
         get() = serversRootDir.canonicalFile
+
+    fun isBlockedRelativePath(relativePath: String): Boolean = Companion.isBlockedRelativePath(relativePath)
+
+    fun sanitizeDisplayName(raw: String): String = Companion.sanitizeDisplayName(raw)
+
+    fun containsLiveLockedDescendant(serverId: String, relativePath: String): Boolean {
+        if (!isServerActive(serverId)) return false
+        if (relativePath.isEmpty()) return true
+        if (relativePath == "worlds") return true
+        val segments = relativePath.split('/')
+        if (segments.size == 2 && segments[0] == "worlds") return true
+        if (LIVE_LOCKED_WORLD_DB_REGEX.matches(relativePath)) return true
+        return isLiveLockedPath(serverId, relativePath)
+    }
 
     fun validateDisplayName(displayName: String): String {
         if (displayName.isEmpty()) {
@@ -224,6 +281,72 @@ class ServerPathGuard(
             throw SecurityException("Cannot copy a directory into itself: $sourceDocumentId")
         }
         return source to target
+    }
+
+    fun assertMoveOrCopyAllowed(
+        serverId: String,
+        sourceRel: String,
+        destParentRel: String,
+        isMove: Boolean,
+    ): Pair<ResolvedDocument, ResolvedDocument> {
+        if (sourceRel.isEmpty()) {
+            throw SecurityException("Cannot ${if (isMove) "move" else "copy"} server root directory")
+        }
+        if (isBlockedRelativePath(sourceRel)) {
+            throw SecurityException("Source path is blocked: $sourceRel")
+        }
+        if (destParentRel.isNotEmpty() && isBlockedRelativePath(destParentRel)) {
+            throw SecurityException("Destination path is blocked: $destParentRel")
+        }
+
+        val sourceDocId = buildDocumentId(serverId, sourceRel)
+        val destParentDocId = buildDocumentId(serverId, destParentRel)
+        val sourceDoc = resolveDocumentId(sourceDocId, requireExists = true)
+        val destParentDoc = resolveDocumentId(destParentDocId, requireExists = true)
+
+        if (sourceDoc.isRoot || sourceDoc.isServerRoot) {
+            throw SecurityException("Cannot ${if (isMove) "move" else "copy"} root or server root directory")
+        }
+        if (!Files.isDirectory(destParentDoc.file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw SecurityException("Destination parent is not a directory: $destParentDocId")
+        }
+        if (sourceDoc.isLiveLocked || containsLiveLockedDescendant(serverId, sourceDoc.relativePath)) {
+            throw SecurityException(
+                "Cannot ${if (isMove) "move" else "copy"} live-locked world path while server '$serverId' is running. Stop the server or use Hot Backup.",
+            )
+        }
+        if (isMove) {
+            assertMutable(sourceDoc, DocumentMutation.MOVE_SOURCE)
+        }
+        assertMutable(destParentDoc, DocumentMutation.CREATE_INSIDE)
+        if (destParentDoc.isLiveLocked) {
+            throw SecurityException(
+                "Destination is live-locked while server '$serverId' is running: $destParentDocId",
+            )
+        }
+
+        val targetRel = if (destParentDoc.relativePath.isEmpty()) {
+            sourceDoc.file.name
+        } else {
+            "${destParentDoc.relativePath}/${sourceDoc.file.name}"
+        }
+        if (isBlockedRelativePath(targetRel)) {
+            throw SecurityException("Target path is blocked: $targetRel")
+        }
+        if (containsLiveLockedDescendant(serverId, targetRel)) {
+            throw SecurityException(
+                "Target overlaps live-locked world path while server '$serverId' is running: $targetRel",
+            )
+        }
+
+        val sourceCanonical = sourceDoc.file.canonicalFile.toPath()
+        val destParentCanonical = destParentDoc.file.canonicalFile.toPath()
+        if (destParentCanonical == sourceCanonical || destParentCanonical.startsWith(sourceCanonical)) {
+            throw SecurityException(
+                "Cannot ${if (isMove) "move" else "copy"} a directory into itself or a descendant: $sourceRel -> $destParentRel",
+            )
+        }
+        return sourceDoc to destParentDoc
     }
 
     fun assertMutable(doc: ResolvedDocument, mutation: DocumentMutation) {

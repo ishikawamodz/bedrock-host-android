@@ -147,6 +147,42 @@ class AppContainer(context: Context) {
             posixOps = AndroidPosixOps,
         )
     }
+
+    val serverPathGuard: com.ishikawamodz.bedrockhost.storage.ServerPathGuard by lazy {
+        com.ishikawamodz.bedrockhost.storage.ServerPathGuard(
+            serversRootDir = serversRootDir,
+            isServerActive = { serverId -> serverManager.isServerActive(serverId) },
+            isLiveLockedPath = { serverId, relativePath ->
+                serverManager.isLiveLockedPath(serverId, relativePath)
+            },
+        )
+    }
+
+    val fileArchiveManager: com.ishikawamodz.bedrockhost.storage.FileArchiveManager by lazy {
+        com.ishikawamodz.bedrockhost.storage.FileArchiveManager(
+            serversRootDir = serversRootDir,
+            cacheDir = appContext.cacheDir,
+            pathGuard = serverPathGuard,
+            posixOps = AndroidPosixOps,
+        )
+    }
+
+    val bedrockPackManager: com.ishikawamodz.bedrockhost.storage.BedrockPackManager by lazy {
+        com.ishikawamodz.bedrockhost.storage.BedrockPackManager(
+            pathGuard = serverPathGuard,
+        )
+    }
+
+    val worldsAndProfileManager: com.ishikawamodz.bedrockhost.storage.WorldsAndProfileManager by lazy {
+        com.ishikawamodz.bedrockhost.storage.WorldsAndProfileManager(
+            serverRepository = serverRepository,
+            cacheDir = appContext.cacheDir,
+            pathGuard = serverPathGuard,
+            worldBackupManager = worldBackupManager,
+            isServerActive = { serverId -> serverManager.isServerActive(serverId) },
+            posixOps = AndroidPosixOps,
+        )
+    }
 }
 
 class BedrockHostApplication : Application() {

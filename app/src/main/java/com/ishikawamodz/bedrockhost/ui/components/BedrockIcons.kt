@@ -466,6 +466,140 @@ object BedrockIcons {
         }
     }
 
+    val Download: ImageVector by lazy {
+        vector("Download") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 4f)
+                lineTo(12f, 15f)
+                moveTo(8f, 11f)
+                lineTo(12f, 15f)
+                lineTo(16f, 11f)
+                moveTo(4f, 16f)
+                verticalLineTo(19f)
+                horizontalLineTo(20f)
+                verticalLineTo(16f)
+            }
+        }
+    }
+
+    val Share: ImageVector by lazy {
+        vector("Share") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(16f, 6f)
+                lineTo(8f, 11f)
+                moveTo(8f, 13f)
+                lineTo(16f, 18f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(18f, 5.5f)
+                moveToRelative(-2.5f, 0f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 20.5f, 5.5f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 15.5f, 5.5f)
+                moveTo(6f, 12f)
+                moveToRelative(-2.5f, 0f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 8.5f, 12f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 3.5f, 12f)
+                moveTo(18f, 18.5f)
+                moveToRelative(-2.5f, 0f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 20.5f, 18.5f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 15.5f, 18.5f)
+            }
+        }
+    }
+
+    val Extract: ImageVector by lazy {
+        vector("Extract") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 9f)
+                verticalLineTo(19f)
+                horizontalLineTo(20f)
+                verticalLineTo(9f)
+                moveTo(12f, 14f)
+                lineTo(12f, 4f)
+                moveTo(8.5f, 7.5f)
+                lineTo(12f, 4f)
+                lineTo(15.5f, 7.5f)
+            }
+        }
+    }
+
+    val MoreVert: ImageVector by lazy {
+        vector("MoreVert") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 6f)
+                moveToRelative(-1.7f, 0f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 13.7f, 6f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 10.3f, 6f)
+                moveTo(12f, 12f)
+                moveToRelative(-1.7f, 0f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 13.7f, 12f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 10.3f, 12f)
+                moveTo(12f, 18f)
+                moveToRelative(-1.7f, 0f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 13.7f, 18f)
+                arcTo(1.7f, 1.7f, 0f, true, true, 10.3f, 18f)
+            }
+        }
+    }
+
+    val FolderCopy: ImageVector by lazy {
+        vector("FolderCopy") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 5f)
+                lineTo(11f, 5f)
+                lineTo(12.5f, 7f)
+                lineTo(20f, 7f)
+                lineTo(20f, 16f)
+                lineTo(6f, 16f)
+                close()
+                moveTo(3f, 9f)
+                lineTo(3f, 19f)
+                lineTo(17f, 19f)
+            }
+        }
+    }
+
+    val Extension: ImageVector by lazy {
+        vector("Extension") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5f, 9f)
+                horizontalLineTo(9.5f)
+                arcTo(2f, 2f, 0f, true, true, 13.5f, 9f)
+                horizontalLineTo(18f)
+                verticalLineTo(13.5f)
+                arcTo(2f, 2f, 0f, true, true, 18f, 17.5f)
+                verticalLineTo(20f)
+                horizontalLineTo(5f)
+                close()
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

@@ -1,6 +1,9 @@
 package com.ishikawamodz.bedrockhost.ui.navigation
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -36,6 +39,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -67,6 +71,8 @@ import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeSetupScreen
 import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeSetupUiState
 import com.ishikawamodz.bedrockhost.ui.files.FilesScreen
 import com.ishikawamodz.bedrockhost.ui.files.FilesViewModel
+import com.ishikawamodz.bedrockhost.ui.files.SaveToDeviceContract
+import com.ishikawamodz.bedrockhost.ui.files.copySafUriToTempFile
 import com.ishikawamodz.bedrockhost.ui.network.NetworkScreen
 import com.ishikawamodz.bedrockhost.ui.network.NetworkViewModel
 import com.ishikawamodz.bedrockhost.ui.oled.OledDeskHostScreen
@@ -74,6 +80,7 @@ import com.ishikawamodz.bedrockhost.ui.settings.OsSurvivalScreen
 import com.ishikawamodz.bedrockhost.ui.settings.OsSurvivalViewModel
 import com.ishikawamodz.bedrockhost.ui.versions.VersionsScreen
 import com.ishikawamodz.bedrockhost.ui.versions.VersionsViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,6 +90,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class HostTab(val label: String) {
     DASHBOARD("Home"),
@@ -103,6 +111,14 @@ enum class NetworkSubTab(val label: String) {
 }
 
 @Immutable
+data class PendingProfileExport(
+    val serverId: String,
+    val serverName: String,
+    val suggestedFileName: String,
+    val mimeType: String = "application/zip",
+)
+
+@Immutable
 data class HostShellUiState(
     val currentTab: HostTab = HostTab.DASHBOARD,
     val consoleSubTab: ConsoleSubTab = ConsoleSubTab.CONSOLE,
@@ -115,6 +131,8 @@ data class HostShellUiState(
     val selectedServer: ServerInstance? = null,
     val runningServerId: String? = null,
     val sustainedPerformancePreferred: Boolean = false,
+    val serverDiskUsageById: Map<String, Long> = emptyMap(),
+    val isProfileTransferBusy: Boolean = false,
 )
 
 private data class NavFlags(
@@ -125,11 +143,16 @@ private data class NavFlags(
     val showDiagnosticsSheet: Boolean = false,
     val showRuntimeSetupFlow: Boolean = false,
     val showServerSwitcher: Boolean = false,
+    val serverDiskUsageById: Map<String, Long> = emptyMap(),
+    val isProfileTransferBusy: Boolean = false,
+    val pendingProfileExport: PendingProfileExport? = null,
 )
 
 class HostViewModel(
     private val serverRepository: ServerRepository,
     private val serverManager: ServerManager,
+    private val worldsAndProfileManager: com.ishikawamodz.bedrockhost.storage.WorldsAndProfileManager? = null,
+    private val fileArchiveManager: com.ishikawamodz.bedrockhost.storage.FileArchiveManager? = null,
 ) : ViewModel() {
 
     private val navFlags = MutableStateFlow(NavFlags())
@@ -154,6 +177,8 @@ class HostViewModel(
             selectedServer = snap.selectedServer,
             runningServerId = runningId,
             sustainedPerformancePreferred = snap.sustainedPerformancePreferred,
+            serverDiskUsageById = flags.serverDiskUsageById,
+            isProfileTransferBusy = flags.isProfileTransferBusy,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -198,6 +223,21 @@ class HostViewModel(
 
     fun setServerSwitcherVisible(visible: Boolean) {
         navFlags.value = navFlags.value.copy(showServerSwitcher = visible)
+        if (visible) {
+            refreshServerDiskUsage()
+        }
+    }
+
+    fun refreshServerDiskUsage() {
+        val manager = worldsAndProfileManager ?: return
+        viewModelScope.launch {
+            val servers = uiState.value.servers
+            val sizes = linkedMapOf<String, Long>()
+            for (srv in servers) {
+                sizes[srv.id] = manager.computeServerDiskUsageBytes(srv.id)
+            }
+            navFlags.value = navFlags.value.copy(serverDiskUsageById = sizes)
+        }
     }
 
     fun showSnackbar(message: String) {
@@ -231,6 +271,111 @@ class HostViewModel(
         }
     }
 
+    fun duplicateServer(sourceServerId: String, newName: String) {
+        val manager = worldsAndProfileManager ?: return
+        if (navFlags.value.isProfileTransferBusy) return
+        navFlags.value = navFlags.value.copy(isProfileTransferBusy = true)
+        viewModelScope.launch {
+            try {
+                manager.duplicateServerProfile(sourceServerId, newName)
+                    .onSuccess { created ->
+                        navFlags.value = navFlags.value.copy(showServerSwitcher = false)
+                        showSnackbar("Duplicated server as ${created.name} (install BDS in Versions if needed)")
+                    }
+                    .onFailure { err ->
+                        showSnackbar(err.message ?: "Failed to duplicate server")
+                    }
+            } finally {
+                navFlags.value = navFlags.value.copy(isProfileTransferBusy = false)
+            }
+        }
+    }
+
+    fun beginProfileExport(server: ServerInstance): com.ishikawamodz.bedrockhost.ui.files.SaveFileRequest? {
+        if (serverManager.isServerActive(server.id)) {
+            showSnackbar("Stop ${server.name} before exporting its profile")
+            return null
+        }
+        val safeBase = server.name.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { server.id }
+        val suggested = "$safeBase-profile.zip"
+        navFlags.value = navFlags.value.copy(
+            pendingProfileExport = PendingProfileExport(
+                serverId = server.id,
+                serverName = server.name,
+                suggestedFileName = suggested,
+            ),
+        )
+        return com.ishikawamodz.bedrockhost.ui.files.SaveFileRequest(
+            suggestedFileName = suggested,
+            mimeType = "application/zip",
+        )
+    }
+
+    fun cancelPendingProfileExport() {
+        navFlags.value = navFlags.value.copy(pendingProfileExport = null)
+    }
+
+    fun completePendingProfileExport(context: android.content.Context, targetUri: android.net.Uri) {
+        val pending = navFlags.value.pendingProfileExport ?: return
+        val manager = worldsAndProfileManager ?: return
+        val archiveMgr = fileArchiveManager ?: return
+        navFlags.value = navFlags.value.copy(
+            pendingProfileExport = null,
+            isProfileTransferBusy = true,
+        )
+        viewModelScope.launch {
+            var tempZip: java.io.File? = null
+            try {
+                val zipFile = manager.prepareProfileExportZip(pending.serverId).getOrThrow()
+                tempZip = zipFile
+                archiveMgr.writeSourceToSafUri(context, zipFile, targetUri).getOrThrow()
+                showSnackbar("Exported ${pending.serverName} profile to device")
+            } catch (t: Throwable) {
+                if (t is kotlin.coroutines.cancellation.CancellationException) throw t
+                showSnackbar(t.message ?: "Failed to export server profile")
+            } finally {
+                tempZip?.delete()
+                navFlags.value = navFlags.value.copy(isProfileTransferBusy = false)
+            }
+        }
+    }
+
+    fun importProfileZipTempFile(tempZipFile: java.io.File, originalFileName: String) {
+        val manager = worldsAndProfileManager ?: run {
+            tempZipFile.delete()
+            return
+        }
+        if (navFlags.value.isProfileTransferBusy) {
+            tempZipFile.delete()
+            return
+        }
+        val cleanName = originalFileName
+            .substringBeforeLast('.')
+            .removeSuffix("-profile")
+            .trim()
+            .take(ServerRepository.MAX_SERVER_NAME_LENGTH)
+            .ifEmpty { "Imported Server" }
+
+        navFlags.value = navFlags.value.copy(isProfileTransferBusy = true)
+        viewModelScope.launch {
+            try {
+                manager.importServerProfileZip(tempZipFile, cleanName)
+                    .onSuccess { imported ->
+                        navFlags.value = navFlags.value.copy(showServerSwitcher = false)
+                        showSnackbar(
+                            "Imported '${imported.server.name}'. Install BDS in Versions before starting.",
+                        )
+                    }
+                    .onFailure { err ->
+                        showSnackbar(err.message ?: "Failed to import server profile")
+                    }
+            } finally {
+                tempZipFile.delete()
+                navFlags.value = navFlags.value.copy(isProfileTransferBusy = false)
+            }
+        }
+    }
+
     fun renameServer(serverId: String, newName: String) {
         viewModelScope.launch {
             serverRepository.renameServer(serverId, newName)
@@ -249,6 +394,7 @@ class HostViewModel(
             serverRepository.deleteServer(serverId, activeRunningServerId = runningId)
                 .onSuccess {
                     serverRepository.ensureDefaultServerIfEmpty()
+                    refreshServerDiskUsage()
                     showSnackbar("Server deleted")
                 }
                 .onFailure { showSnackbar(it.message ?: "Cannot delete server") }
@@ -264,10 +410,17 @@ class HostViewModel(
     class Factory(
         private val serverRepository: ServerRepository,
         private val serverManager: ServerManager,
+        private val worldsAndProfileManager: com.ishikawamodz.bedrockhost.storage.WorldsAndProfileManager? = null,
+        private val fileArchiveManager: com.ishikawamodz.bedrockhost.storage.FileArchiveManager? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return HostViewModel(serverRepository, serverManager) as T
+            return HostViewModel(
+                serverRepository = serverRepository,
+                serverManager = serverManager,
+                worldsAndProfileManager = worldsAndProfileManager,
+                fileArchiveManager = fileArchiveManager,
+            ) as T
         }
     }
 }
@@ -409,11 +562,14 @@ fun HostRootScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val hostViewModel: HostViewModel = viewModel(
         factory = HostViewModel.Factory(
             serverRepository = appContainer.serverRepository,
             serverManager = appContainer.serverManager,
+            worldsAndProfileManager = appContainer.worldsAndProfileManager,
+            fileArchiveManager = appContainer.fileArchiveManager,
         ),
     )
     val dashboardViewModel: DashboardViewModel = viewModel(
@@ -459,6 +615,11 @@ fun HostRootScreen(
             serversRootDir = appContainer.serversRootDir,
             contentPackImporter = appContainer.contentPackImporter,
             worldBackupManager = appContainer.worldBackupManager,
+            cacheDir = appContainer.appContext.cacheDir,
+            pathGuard = appContainer.serverPathGuard,
+            fileArchiveManager = appContainer.fileArchiveManager,
+            bedrockPackManager = appContainer.bedrockPackManager,
+            worldsAndProfileManager = appContainer.worldsAndProfileManager,
         ),
     )
     val networkViewModel: NetworkViewModel = viewModel(
@@ -480,6 +641,32 @@ fun HostRootScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val dashboardConsoleSnapshotsFlow = remember(appContainer.serverManager) {
         appContainer.serverManager.consoleBuffer.observeSnapshots()
+    }
+
+    val profileExportLauncher = rememberLauncherForActivityResult(
+        contract = SaveToDeviceContract(),
+    ) { targetUri: Uri? ->
+        if (targetUri == null) {
+            hostViewModel.cancelPendingProfileExport()
+        } else {
+            hostViewModel.completePendingProfileExport(context.applicationContext, targetUri)
+        }
+    }
+
+    val profileImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val staged = withContext(Dispatchers.IO) {
+                copySafUriToTempFile(context.applicationContext, uri, fallbackName = "ImportedServer.zip")
+            }
+            staged.onSuccess { (tempFile, displayName) ->
+                hostViewModel.importProfileZipTempFile(tempFile, displayName)
+            }.onFailure { err ->
+                hostViewModel.showSnackbar(err.message ?: "Could not read profile archive")
+            }
+        }
     }
 
     BackHandler(enabled = hostState.showRuntimeSetupFlow) {
@@ -598,8 +785,17 @@ fun HostRootScreen(
             servers = hostState.servers,
             selectedServerId = hostState.selectedServer?.id,
             runningServerId = hostState.runningServerId,
+            diskUsageBytesByServerId = hostState.serverDiskUsageById,
+            isBusy = hostState.isProfileTransferBusy,
             onSelectServer = hostViewModel::selectServer,
             onCreateServer = hostViewModel::createServer,
+            onImportProfileZip = { profileImportLauncher.launch(arrayOf("application/zip", "*/*")) },
+            onDuplicateServer = hostViewModel::duplicateServer,
+            onExportProfileZip = { server ->
+                hostViewModel.beginProfileExport(server)?.let { req ->
+                    profileExportLauncher.launch(req)
+                }
+            },
             onRenameServer = hostViewModel::renameServer,
             onDeleteServer = hostViewModel::deleteServer,
             onDismiss = { hostViewModel.setServerSwitcherVisible(false) },

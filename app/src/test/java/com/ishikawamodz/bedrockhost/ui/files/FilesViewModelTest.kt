@@ -150,4 +150,164 @@ class FilesViewModelTest {
             collectJob.cancel()
             serverManager.shutdown()
         }
+
+    @Test
+    fun `search, Name-Newest-Largest sorting, editable detection, binary guard, upload conflict queue, and cancel-safe device export`() =
+        runTest {
+            val serversRoot = tempFolder.newFolder("servers-ui-m45a")
+            val cacheDir = tempFolder.newFolder("cache-ui-m45a")
+            val repo = ServerRepository(
+                store = InMemoryHostStateStore(),
+                serversRootDir = serversRoot,
+                nowEpochMs = { 5_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val server = repo.ensureDefaultServerIfEmpty().selectedServer!!
+            val serverDir = repo.serverDirectory(server.id)
+
+            val alpha = File(serverDir, "alpha.md").apply {
+                writeText("a".repeat(20))
+                setLastModified(1_000L)
+            }
+            val beta = File(serverDir, "beta.cfg").apply {
+                writeText("b".repeat(500))
+                setLastModified(3_000L)
+            }
+            val gamma = File(serverDir, "gamma.toml").apply {
+                writeText("c".repeat(100))
+                setLastModified(2_000L)
+            }
+            val binaryRenamed = File(serverDir, "binary_as.txt").apply {
+                writeBytes(byteArrayOf(0x01, 0x00, 0x02))
+                setLastModified(500L)
+            }
+            File(serverDir, "sub_folder").mkdirs()
+
+            val adapter = object : ServerEngineAdapter {
+                override val serverType = ServerType.BEDROCK_VANILLA
+                override val state = MutableStateFlow<ServerState>(ServerState.Stopped)
+                override val logLines = MutableSharedFlow<ServerLogLine>()
+                override suspend fun start(request: ServerStartRequest) = Result.success(Unit)
+                override suspend fun stop(gracefulTimeoutMs: Long) = Result.success(Unit)
+                override suspend fun sendCommand(rawCommand: String) = Result.success(Unit)
+                override suspend fun updateConfig(serverDirectoryPath: String, patch: ServerConfigPatch) =
+                    Result.success(Unit)
+                override fun isLiveLockedPath(relativePath: String) = false
+            }
+            val serverManager = ServerManager(adapter = adapter, ioDispatcher = Dispatchers.Unconfined)
+
+            val vm = FilesViewModel(
+                serverRepository = repo,
+                serverManager = serverManager,
+                serversRootDir = serversRoot,
+                contentPackImporter = ContentPackImporter(
+                    posixOps = JvmPosixOps(),
+                    ioDispatcher = Dispatchers.Unconfined,
+                ),
+                worldBackupManager = WorldBackupManager(
+                    posixOps = JvmPosixOps(),
+                    ioDispatcher = Dispatchers.Unconfined,
+                ),
+                ioDispatcher = Dispatchers.Unconfined,
+                cacheDir = cacheDir,
+            )
+
+            val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+            vm.loadForSelectedServer()
+            advanceUntilIdle()
+
+            // Editable extension detection (M4.5A expanded list + size cap)
+            assertTrue(FilesViewModel.isEditableTextFile("readme.md", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("settings.cfg", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("pack.mcmeta", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("data.csv", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("server.log", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("config.ini", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("cargo.toml", 100L))
+            assertFalse(FilesViewModel.isEditableTextFile("huge.json", FilesViewModel.MAX_EDITABLE_TEXT_BYTES + 1L))
+            assertFalse(FilesViewModel.isEditableTextFile("level.dat", 100L))
+
+            // Sorting: Name (folders first, then alphabetical)
+            vm.selectSortMode(FileSortMode.NAME)
+            advanceUntilIdle()
+            val nameOrder = vm.uiState.value.entries.map { it.name }
+            assertEquals("sub_folder", nameOrder.first())
+            val filesByName = nameOrder.drop(1)
+            assertEquals(listOf("alpha.md", "beta.cfg", "binary_as.txt", "gamma.toml"), filesByName)
+
+            // Sorting: Newest
+            vm.selectSortMode(FileSortMode.NEWEST)
+            advanceUntilIdle()
+            assertEquals(
+                listOf("beta.cfg", "gamma.toml", "alpha.md", "binary_as.txt"),
+                vm.uiState.value.entries.drop(1).map { it.name },
+            )
+
+            // Sorting: Largest
+            vm.selectSortMode(FileSortMode.LARGEST)
+            advanceUntilIdle()
+            assertEquals(
+                listOf("beta.cfg", "gamma.toml", "alpha.md", "binary_as.txt"),
+                vm.uiState.value.entries.drop(1).map { it.name },
+            )
+
+            // Search filter
+            vm.updateSearchQuery("GAM")
+            advanceUntilIdle()
+            assertEquals(listOf("gamma.toml"), vm.uiState.value.entries.map { it.name })
+            vm.updateSearchQuery("")
+            advanceUntilIdle()
+
+            // Binary file renamed to .txt must NOT open in editor
+            val binEntry = vm.uiState.value.entries.first { it.name == binaryRenamed.name }
+            vm.openFileForEdit(binEntry)
+            advanceUntilIdle()
+            assertEquals(null, vm.uiState.value.editor)
+
+            // Sequential multi-file upload conflict queue
+            vm.enqueueUploads(
+                listOf(
+                    QueuedUploadItem("alpha.md") { "ALPHA_NEW".byteInputStream() },
+                    QueuedUploadItem("brand_new.txt") { "FRESH".byteInputStream() },
+                    QueuedUploadItem("beta.cfg") { "BETA_NEW".byteInputStream() },
+                ),
+            )
+            advanceUntilIdle()
+
+            // First item conflicts with existing alpha.md -> pauses cleanly with dialog state
+            assertEquals("alpha.md", vm.uiState.value.uploadConflict?.fileName)
+            assertEquals(3, vm.uiState.value.uploadConflict?.remainingCount)
+
+            // Choose KEEP_BOTH for alpha.md -> proceeds through brand_new.txt and pauses on beta.cfg
+            vm.resolveUploadConflict(UploadConflictResolution.KEEP_BOTH)
+            advanceUntilIdle()
+            assertTrue(File(serverDir, "alpha (1).md").isFile)
+            assertEquals("ALPHA_NEW", File(serverDir, "alpha (1).md").readText())
+            assertEquals("FRESH", File(serverDir, "brand_new.txt").readText())
+            assertEquals("beta.cfg", vm.uiState.value.uploadConflict?.fileName)
+
+            // Choose REPLACE for beta.cfg -> finishes queue
+            vm.resolveUploadConflict(UploadConflictResolution.REPLACE)
+            advanceUntilIdle()
+            assertEquals(null, vm.uiState.value.uploadConflict)
+            assertEquals("BETA_NEW", beta.readText())
+            assertEquals("a".repeat(20), alpha.readText())
+            assertEquals("c".repeat(100), gamma.readText())
+
+            // Cancel-safe pending device export: canceling creates zero temp files in export_staging
+            val folderEntry = vm.uiState.value.entries.first { it.name == "sub_folder" }
+            val req = vm.beginEntryDeviceExport(folderEntry)
+            assertNotNull(req)
+            assertEquals("sub_folder.zip", req?.suggestedFileName)
+            assertNotNull(vm.uiState.value.pendingDeviceExport)
+
+            vm.cancelPendingDeviceExport()
+            advanceUntilIdle()
+            assertEquals(null, vm.uiState.value.pendingDeviceExport)
+            val exportStaging = File(cacheDir, "export_staging")
+            assertTrue(!exportStaging.exists() || exportStaging.listFiles().isNullOrEmpty())
+
+            collectJob.cancel()
+            serverManager.shutdown()
+        }
 }

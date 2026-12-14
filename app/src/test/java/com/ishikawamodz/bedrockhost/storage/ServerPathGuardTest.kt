@@ -223,4 +223,70 @@ class ServerPathGuardTest {
         assertFalse(guard.isChildDocument("srv-1/worlds", "srv-1/server.properties"))
         assertEquals("srv-1/worlds/MyWorld/db/CURRENT", unlockedCurrent.documentId)
     }
+
+    @Test
+    fun `exposes isBlockedRelativePath, containsLiveLockedDescendant, sanitizeDisplayName, and assertMoveOrCopyAllowed`() {
+        val (serversRoot, srv) = createServerTree()
+        File(srv, "dirA/sub").mkdirs()
+        File(srv, "dirA/hello.txt").writeText("hi")
+        File(srv, "dirB").mkdirs()
+
+        var running = true
+        val guard = ServerPathGuard(
+            serversRootDir = serversRoot,
+            isServerActive = { id -> running && id == "srv-1" },
+        )
+
+        // isBlockedRelativePath
+        assertTrue(guard.isBlockedRelativePath("keys"))
+        assertTrue(guard.isBlockedRelativePath("keys/private.pem"))
+        assertTrue(guard.isBlockedRelativePath("bedrock_server"))
+        assertTrue(guard.isBlockedRelativePath(".bedrockhost-version"))
+        assertTrue(guard.isBlockedRelativePath("worlds/.bedrockhost-tmp"))
+        assertFalse(guard.isBlockedRelativePath("worlds/Bedrock level"))
+        assertFalse(guard.isBlockedRelativePath("server.properties"))
+
+        // sanitizeDisplayName allows spaces, trims, rejects invalid/blocked
+        assertEquals("Bedrock level", guard.sanitizeDisplayName("  Bedrock level  "))
+        for (bad in listOf("", "   ", ".", "..", "a/b", "a\\b", "x\u0000y", "keys", "bedrock_server", ".bedrockhost-1", "a".repeat(256))) {
+            assertThrows("Expected SecurityException for '$bad'", SecurityException::class.java) {
+                guard.sanitizeDisplayName(bad)
+            }
+        }
+
+        // containsLiveLockedDescendant when running
+        assertTrue(guard.containsLiveLockedDescendant("srv-1", ""))
+        assertTrue(guard.containsLiveLockedDescendant("srv-1", "worlds"))
+        assertTrue(guard.containsLiveLockedDescendant("srv-1", "worlds/MyWorld"))
+        assertTrue(guard.containsLiveLockedDescendant("srv-1", "worlds/MyWorld/db"))
+        assertTrue(guard.containsLiveLockedDescendant("srv-1", "worlds/MyWorld/db/CURRENT"))
+        assertFalse(guard.containsLiveLockedDescendant("srv-1", "worlds/MyWorld/levelname.txt"))
+        assertFalse(guard.containsLiveLockedDescendant("srv-1", "server.properties"))
+
+        // assertMoveOrCopyAllowed rejects live-locked source while running
+        assertThrows(SecurityException::class.java) {
+            guard.assertMoveOrCopyAllowed("srv-1", "worlds/MyWorld", "dirB", isMove = true)
+        }
+        assertThrows(SecurityException::class.java) {
+            guard.assertMoveOrCopyAllowed("srv-1", "worlds/MyWorld", "dirB", isMove = false)
+        }
+
+        // Rejects moving/copying directory into itself or descendant
+        running = false
+        assertFalse(guard.containsLiveLockedDescendant("srv-1", "worlds/MyWorld/db"))
+        assertThrows(SecurityException::class.java) {
+            guard.assertMoveOrCopyAllowed("srv-1", "dirA", "dirA", isMove = true)
+        }
+        assertThrows(SecurityException::class.java) {
+            guard.assertMoveOrCopyAllowed("srv-1", "dirA", "dirA/sub", isMove = false)
+        }
+        assertThrows(SecurityException::class.java) {
+            guard.assertMoveOrCopyAllowed("srv-1", "keys", "dirB", isMove = false)
+        }
+
+        // Valid move/copy succeeds
+        val (src, dst) = guard.assertMoveOrCopyAllowed("srv-1", "dirA/hello.txt", "dirB", isMove = true)
+        assertEquals("dirA/hello.txt", src.relativePath)
+        assertEquals("dirB", dst.relativePath)
+    }
 }

@@ -3,6 +3,7 @@ package com.ishikawamodz.bedrockhost.ui.navigation
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,11 +20,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,12 +43,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
 import com.ishikawamodz.bedrockhost.ui.components.BedrockIcons
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
+import com.ishikawamodz.bedrockhost.ui.components.formatBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -50,8 +58,13 @@ fun ServerSwitcherSheet(
     servers: List<ServerInstance>,
     selectedServerId: String?,
     runningServerId: String?,
+    diskUsageBytesByServerId: Map<String, Long>,
+    isBusy: Boolean,
     onSelectServer: (String) -> Unit,
     onCreateServer: (name: String, ipv4Port: Int, ipv6Port: Int) -> Unit,
+    onImportProfileZip: () -> Unit,
+    onDuplicateServer: (serverId: String, newName: String) -> Unit,
+    onExportProfileZip: (ServerInstance) -> Unit,
     onRenameServer: (serverId: String, newName: String) -> Unit,
     onDeleteServer: (serverId: String) -> Unit,
     onDismiss: () -> Unit,
@@ -67,8 +80,13 @@ fun ServerSwitcherSheet(
             servers = servers,
             selectedServerId = selectedServerId,
             runningServerId = runningServerId,
+            diskUsageBytesByServerId = diskUsageBytesByServerId,
+            isBusy = isBusy,
             onSelectServer = onSelectServer,
             onCreateServer = onCreateServer,
+            onImportProfileZip = onImportProfileZip,
+            onDuplicateServer = onDuplicateServer,
+            onExportProfileZip = onExportProfileZip,
             onRenameServer = onRenameServer,
             onDeleteServer = onDeleteServer,
         )
@@ -80,13 +98,19 @@ fun ServerSwitcherContent(
     servers: List<ServerInstance>,
     selectedServerId: String?,
     runningServerId: String?,
+    diskUsageBytesByServerId: Map<String, Long>,
+    isBusy: Boolean,
     onSelectServer: (String) -> Unit,
     onCreateServer: (name: String, ipv4Port: Int, ipv6Port: Int) -> Unit,
+    onImportProfileZip: () -> Unit,
+    onDuplicateServer: (serverId: String, newName: String) -> Unit,
+    onExportProfileZip: (ServerInstance) -> Unit,
     onRenameServer: (serverId: String, newName: String) -> Unit,
     onDeleteServer: (serverId: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var duplicateTarget by remember { mutableStateOf<ServerInstance?>(null) }
     var renameTarget by remember { mutableStateOf<ServerInstance?>(null) }
     var deleteTarget by remember { mutableStateOf<ServerInstance?>(null) }
 
@@ -108,7 +132,10 @@ fun ServerSwitcherContent(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-            Button(onClick = { showCreateDialog = true }) {
+            Button(
+                onClick = { showCreateDialog = true },
+                enabled = !isBusy,
+            ) {
                 Icon(
                     imageVector = BedrockIcons.Add,
                     contentDescription = "New Server",
@@ -123,10 +150,36 @@ fun ServerSwitcherContent(
             }
         }
 
+        OutlinedButton(
+            onClick = onImportProfileZip,
+            enabled = !isBusy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = BedrockIcons.Upload,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Import Profile ZIP",
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
+        if (isBusy) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = BedrockColors.CobaltAccent,
+                trackColor = BedrockColors.GraphiteElevated,
+            )
+        }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp),
+                .heightIn(max = 380.dp),
             contentPadding = PaddingValues(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -136,13 +189,16 @@ fun ServerSwitcherContent(
             ) { server ->
                 val isSelected = server.id == selectedServerId
                 val isRunning = server.id == runningServerId
+                val diskBytes = diskUsageBytesByServerId[server.id]
+                var menuExpanded by remember(server.id) { mutableStateOf(false) }
+
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (isSelected) BedrockColors.GraphiteElevated else BedrockColors.GraphiteBase,
                     border = if (isSelected) BorderStroke(1.dp, BedrockColors.CobaltAccent) else null,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onSelectServer(server.id) },
+                        .clickable(enabled = !isBusy) { onSelectServer(server.id) },
                 ) {
                     Row(
                         modifier = Modifier
@@ -157,13 +213,14 @@ fun ServerSwitcherContent(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
                                     text = server.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = BedrockColors.TextPrimary,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (isRunning) {
@@ -174,37 +231,116 @@ fun ServerSwitcherContent(
                                         textColor = BedrockColors.StatusOnline,
                                     )
                                 }
+                                if (diskBytes != null) {
+                                    StatusPill(
+                                        text = formatBytes(diskBytes),
+                                        containerColor = BedrockColors.GraphiteSurface,
+                                        borderColor = BedrockColors.GraphiteBorder,
+                                        textColor = BedrockColors.TextSecondary,
+                                    )
+                                }
                             }
                             val ver = server.serverVersion.ifBlank { "No BDS" }
                             Text(
                                 text = "$ver • Port ${server.ipv4Port} • ${server.networkMode.name}",
                                 style = BedrockNumericStyles.labelNumeric,
                                 color = BedrockColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { renameTarget = server }) {
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                enabled = !isBusy,
+                            ) {
                                 Icon(
-                                    imageVector = BedrockIcons.Edit,
-                                    contentDescription = "Rename ${server.name}",
+                                    imageVector = BedrockIcons.MoreVert,
+                                    contentDescription = "Actions for ${server.name}",
                                     tint = BedrockColors.TextSecondary,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
-                            IconButton(
-                                onClick = { deleteTarget = server },
-                                enabled = !isRunning && servers.size > 1,
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                containerColor = BedrockColors.GraphiteElevated,
                             ) {
-                                Icon(
-                                    imageVector = BedrockIcons.Delete,
-                                    contentDescription = "Delete ${server.name}",
-                                    tint = if (!isRunning && servers.size > 1) {
-                                        BedrockColors.StatusError
-                                    } else {
-                                        BedrockColors.GraphiteBorder
+                                DropdownMenuItem(
+                                    text = { Text("Duplicate") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = BedrockIcons.FolderCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     },
-                                    modifier = Modifier.size(18.dp),
+                                    enabled = !isRunning && !isBusy,
+                                    onClick = {
+                                        menuExpanded = false
+                                        duplicateTarget = server
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Export Profile ZIP") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = BedrockIcons.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    enabled = !isRunning && !isBusy,
+                                    onClick = {
+                                        menuExpanded = false
+                                        onExportProfileZip(server)
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Rename") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = BedrockIcons.Edit,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        menuExpanded = false
+                                        renameTarget = server
+                                    },
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Delete",
+                                            color = if (!isRunning && servers.size > 1) {
+                                                BedrockColors.StatusError
+                                            } else {
+                                                BedrockColors.TextSecondary
+                                            },
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = BedrockIcons.Delete,
+                                            contentDescription = null,
+                                            tint = if (!isRunning && servers.size > 1) {
+                                                BedrockColors.StatusError
+                                            } else {
+                                                BedrockColors.TextSecondary
+                                            },
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    enabled = !isRunning && servers.size > 1 && !isBusy,
+                                    onClick = {
+                                        menuExpanded = false
+                                        deleteTarget = server
+                                    },
                                 )
                             }
                         }
@@ -224,8 +360,23 @@ fun ServerSwitcherContent(
         )
     }
 
+    duplicateTarget?.let { target ->
+        ServerNameInputDialog(
+            title = "Duplicate ${target.name}",
+            confirmLabel = "Duplicate",
+            initialName = "${target.name} Copy".take(48),
+            onConfirm = { newName ->
+                duplicateTarget = null
+                onDuplicateServer(target.id, newName)
+            },
+            onDismiss = { duplicateTarget = null },
+        )
+    }
+
     renameTarget?.let { target ->
-        RenameServerDialog(
+        ServerNameInputDialog(
+            title = "Rename Server",
+            confirmLabel = "Save",
             initialName = target.name,
             onConfirm = { newName ->
                 renameTarget = null
@@ -342,16 +493,19 @@ private fun CreateServerDialog(
 }
 
 @Composable
-private fun RenameServerDialog(
+private fun ServerNameInputDialog(
+    title: String,
+    confirmLabel: String,
     initialName: String,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var name by remember(initialName) { mutableStateOf(initialName) }
+    val clean = name.trim()
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = BedrockColors.GraphiteSurface,
-        title = { Text("Rename Server") },
+        title = { Text(title) },
         text = {
             OutlinedTextField(
                 value = name,
@@ -363,15 +517,15 @@ private fun RenameServerDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(name.trim()) },
-                enabled = name.trim().isNotEmpty(),
+                onClick = { onConfirm(clean) },
+                enabled = clean.isNotEmpty() && clean.length <= 48,
             ) {
-                Text("Save")
+                Text(confirmLabel, maxLines = 1, softWrap = false)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("Cancel", maxLines = 1, softWrap = false)
             }
         },
     )
