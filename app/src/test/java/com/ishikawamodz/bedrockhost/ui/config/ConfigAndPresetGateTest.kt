@@ -250,4 +250,57 @@ class ConfigAndPresetGateTest {
         collectJob.cancel()
         manager.shutdown()
     }
+
+    @Test
+    fun `stageGameplayPreset stages changes with hint and saveProperties writes atomic backup`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers-quick-preset")
+        val cacheDir = tempFolder.newFolder("box64_cache_quick_preset")
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = serversRoot,
+            nowEpochMs = { 1_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val server = repo.ensureDefaultServerIfEmpty().selectedServer!!
+        val serverDir = repo.serverDirectory(server.id)
+        val propsFile = File(serverDir, "server.properties")
+        val backupFile = File(serverDir, "server.properties.bak")
+        val initialContent = "server-name=My World\ngamemode=survival\ndifficulty=normal\nallow-cheats=false\n"
+        propsFile.writeText(initialContent)
+
+        val manager = createFakeManager(cacheDir)
+        val vm = ConfigViewModel(
+            serverRepository = repo,
+            serverManager = manager,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+        vm.loadForSelectedServer()
+        advanceUntilIdle()
+
+        vm.stageGameplayPreset(com.ishikawamodz.bedrockhost.bds.GameplayQuickPreset.CREATIVE)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.hasUnsavedChanges)
+        assertTrue(vm.uiState.value.stagedPresetHint?.contains("tap Save") == true)
+        assertEquals("creative", vm.uiState.value.document["gamemode"])
+        assertEquals("peaceful", vm.uiState.value.document["difficulty"])
+        assertEquals("true", vm.uiState.value.document["allow-cheats"])
+        // File on disk is NOT mutated until Save
+        assertEquals(initialContent, propsFile.readText())
+
+        vm.saveProperties()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.hasUnsavedChanges)
+        assertEquals(null, vm.uiState.value.stagedPresetHint)
+        assertTrue(backupFile.isFile)
+        assertEquals(initialContent, backupFile.readText())
+        val saved = ServerPropertiesStore.readFile(propsFile)
+        assertEquals("creative", saved["gamemode"])
+        assertEquals("peaceful", saved["difficulty"])
+        assertEquals("true", saved["allow-cheats"])
+
+        collectJob.cancel()
+        manager.shutdown()
+    }
 }

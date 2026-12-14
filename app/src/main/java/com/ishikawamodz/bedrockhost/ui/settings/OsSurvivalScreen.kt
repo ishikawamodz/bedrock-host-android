@@ -1,6 +1,8 @@
 package com.ishikawamodz.bedrockhost.ui.settings
 
+import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,10 +18,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,20 +44,28 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
+import com.ishikawamodz.bedrockhost.runtime.ArtifactManifest
 import com.ishikawamodz.bedrockhost.ui.components.BedrockIcons
 import com.ishikawamodz.bedrockhost.ui.components.SectionCard
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
 import com.ishikawamodz.bedrockhost.ui.components.SystemSettingsHelper
 import com.ishikawamodz.bedrockhost.ui.components.copyToClipboard
+import com.ishikawamodz.bedrockhost.ui.components.formatBytes
 
 @Composable
 fun OsSurvivalScreen(
     viewModel: OsSurvivalViewModel,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenSetupWizard: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val sustainedSupported = remember(context) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isSustainedPerformanceModeSupported == true
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshSystemStatus(context)
@@ -66,6 +78,7 @@ fun OsSurvivalScreen(
     OsSurvivalContent(
         state = state,
         sdkVersion = Build.VERSION.SDK_INT,
+        sustainedPerformanceSupported = sustainedSupported,
         onOpenBatterySettings = { SystemSettingsHelper.openBatteryOptimizationSettings(context) },
         onOpenNotificationSettings = { SystemSettingsHelper.openAppNotificationSettings(context) },
         onOpenDeveloperOptions = { SystemSettingsHelper.openDeveloperOptions(context) },
@@ -74,6 +87,11 @@ fun OsSurvivalScreen(
                 onShowMessage("Copied $label")
             }
         },
+        onToggleLeanHostMode = viewModel::setLeanHostModeEnabled,
+        onToggleAutoOledOnStart = viewModel::setAutoOledOnServerStart,
+        onToggleSustainedPerformance = viewModel::setSustainedPerformancePreferred,
+        onOpenSetupWizard = onOpenSetupWizard,
+        onOpenDiagnostics = onOpenDiagnostics,
         modifier = modifier,
     )
 }
@@ -87,6 +105,12 @@ fun OsSurvivalContent(
     onOpenDeveloperOptions: () -> Unit,
     onCopyCommand: (label: String, command: String) -> Unit,
     modifier: Modifier = Modifier,
+    sustainedPerformanceSupported: Boolean = false,
+    onToggleLeanHostMode: (Boolean) -> Unit = {},
+    onToggleAutoOledOnStart: (Boolean) -> Unit = {},
+    onToggleSustainedPerformance: (Boolean) -> Unit = {},
+    onOpenSetupWizard: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
 ) {
     val status = state.status
     val allPassed = status.passedVerifiableChecksCount == status.totalVerifiableChecksCount
@@ -387,6 +411,149 @@ fun OsSurvivalContent(
                 }
             }
         }
+
+        item(key = "host-tuning-card") {
+            SectionCard {
+                Text(
+                    text = "Host Tuning",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BedrockColors.TextPrimary,
+                )
+                HostTuningSwitchRow(
+                    title = "Lean Host Mode",
+                    subtitle = "Reduces in-app UI overhead while hosting by pausing Dashboard hardware telemetry & mini live output and slowing Console updates to 500 ms. Automatically prefers Sustained Performance in OLED mode (when supported).",
+                    checked = state.leanHostModeEnabled,
+                    onCheckedChange = onToggleLeanHostMode,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                HostTuningSwitchRow(
+                    title = "Auto-enter OLED Mode on Start",
+                    subtitle = "Opens pitch-black OLED Desk Host Mode automatically when starting a server (auto-blacks out after 6s).",
+                    checked = state.autoOledOnServerStart,
+                    onCheckedChange = onToggleAutoOledOnStart,
+                )
+                if (sustainedPerformanceSupported) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    HostTuningSwitchRow(
+                        title = "Sustained Performance Mode",
+                        subtitle = "Requests Android's sustained thermal window hint during OLED Desk Host sessions.",
+                        checked = state.sustainedPerformancePreferred,
+                        onCheckedChange = onToggleSustainedPerformance,
+                    )
+                }
+            }
+        }
+
+        item(key = "container-runtime-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Container Runtime",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    LiveStatusBadge(
+                        text = if (state.isRuntimeReady) "Ready" else "Not Installed",
+                        ok = state.isRuntimeReady,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Ubuntu ${ArtifactManifest.ROOTFS_VERSION} Rootfs + Box64",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = BedrockColors.TextSecondary,
+                    )
+                    Text(
+                        text = formatBytes(state.rootfsFootprintBytes),
+                        style = BedrockNumericStyles.bodyNumeric,
+                        color = BedrockColors.TextPrimary,
+                    )
+                }
+                Text(
+                    text = state.box64VersionSummary,
+                    style = BedrockNumericStyles.labelNumeric,
+                    color = BedrockColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenSetupWizard,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = "Re-run Setup Wizard",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = BedrockIcons.Diagnostics,
+                            contentDescription = "Diagnostics",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Diagnostics",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostTuningSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = BedrockColors.TextPrimary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = BedrockColors.TextSecondary,
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }
 

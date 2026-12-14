@@ -117,10 +117,20 @@ data class DashboardUiState(
     val activeNetwork: ActiveNetworkInfo = ActiveNetworkInfo(null, ActiveNetworkTransport.NONE),
     val lanIpDrift: LanIpDriftResult? = null,
     val notificationsEnabled: Boolean = true,
+    val leanHostModeEnabled: Boolean = false,
+    val autoOledOnServerStart: Boolean = false,
 ) {
     val activeSelectedServerIsRunningOrStarting: Boolean
         get() = runtimeState.isRunningOrStarting &&
             (runtimeState.activeServer?.id == selectedServer?.id)
+
+    val isLeanHostActive: Boolean
+        get() = leanHostModeEnabled &&
+            selectedServer != null &&
+            runtimeState.activeServer?.id == selectedServer.id &&
+            (runtimeState.serverState is ServerState.Preparing ||
+                runtimeState.serverState is ServerState.Starting ||
+                runtimeState.serverState is ServerState.Running)
 
     val anotherServerIsRunning: Boolean
         get() {
@@ -313,6 +323,8 @@ class DashboardViewModel(
             activeNetwork = probe.activeNetwork,
             lanIpDrift = probe.lanIpDrift,
             notificationsEnabled = probe.notificationsEnabled,
+            leanHostModeEnabled = storeSnap.leanHostModeEnabled,
+            autoOledOnServerStart = storeSnap.autoOledOnServerStart,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -506,7 +518,12 @@ class DashboardViewModel(
         }
     }
 
-    fun startSelectedServer(context: Context, onNeedsRuntimeSetup: () -> Unit, onNeedsBdsVersion: () -> Unit) {
+    fun startSelectedServer(
+        context: Context,
+        onNeedsRuntimeSetup: () -> Unit,
+        onNeedsBdsVersion: () -> Unit,
+        onAutoEnterOled: () -> Unit = {},
+    ) {
         val state = uiState.value
         val server = state.selectedServer ?: return
         if (!state.isRuntimeReady) {
@@ -533,6 +550,9 @@ class DashboardViewModel(
             forceNoSeccomp = settings.forceNoSeccomp,
         )
         ContextCompat.startForegroundService(context, intent)
+        if (state.autoOledOnServerStart) {
+            onAutoEnterOled()
+        }
     }
 
     fun stopActiveServer(context: Context) {

@@ -76,6 +76,8 @@ import com.ishikawamodz.bedrockhost.ui.files.copySafUriToTempFile
 import com.ishikawamodz.bedrockhost.ui.network.NetworkScreen
 import com.ishikawamodz.bedrockhost.ui.network.NetworkViewModel
 import com.ishikawamodz.bedrockhost.ui.oled.OledDeskHostScreen
+import com.ishikawamodz.bedrockhost.ui.onboarding.OnboardingScreen
+import com.ishikawamodz.bedrockhost.ui.onboarding.OnboardingViewModel
 import com.ishikawamodz.bedrockhost.ui.settings.OsSurvivalScreen
 import com.ishikawamodz.bedrockhost.ui.settings.OsSurvivalViewModel
 import com.ishikawamodz.bedrockhost.ui.versions.VersionsScreen
@@ -107,7 +109,7 @@ enum class ConsoleSubTab(val label: String) {
 
 enum class NetworkSubTab(val label: String) {
     NETWORKING("Networking"),
-    OS_SURVIVAL("OS Survival"),
+    OS_SURVIVAL("Host & OS"),
 }
 
 @Immutable
@@ -120,6 +122,8 @@ data class PendingProfileExport(
 
 @Immutable
 data class HostShellUiState(
+    val hasResolvedInitialOnboardingGate: Boolean = false,
+    val showOnboardingWizard: Boolean = false,
     val currentTab: HostTab = HostTab.DASHBOARD,
     val consoleSubTab: ConsoleSubTab = ConsoleSubTab.CONSOLE,
     val networkSubTab: NetworkSubTab = NetworkSubTab.NETWORKING,
@@ -131,11 +135,14 @@ data class HostShellUiState(
     val selectedServer: ServerInstance? = null,
     val runningServerId: String? = null,
     val sustainedPerformancePreferred: Boolean = false,
+    val leanHostModeEnabled: Boolean = false,
     val serverDiskUsageById: Map<String, Long> = emptyMap(),
     val isProfileTransferBusy: Boolean = false,
 )
 
 private data class NavFlags(
+    val hasResolvedInitialOnboardingGate: Boolean = false,
+    val showOnboardingWizard: Boolean = false,
     val currentTab: HostTab = HostTab.DASHBOARD,
     val consoleSubTab: ConsoleSubTab = ConsoleSubTab.CONSOLE,
     val networkSubTab: NetworkSubTab = NetworkSubTab.NETWORKING,
@@ -166,6 +173,8 @@ class HostViewModel(
     ) { flags, snap, runtime ->
         val runningId = if (runtime.isRunningOrStarting) runtime.activeServer?.id else null
         HostShellUiState(
+            hasResolvedInitialOnboardingGate = flags.hasResolvedInitialOnboardingGate,
+            showOnboardingWizard = flags.showOnboardingWizard,
             currentTab = flags.currentTab,
             consoleSubTab = flags.consoleSubTab,
             networkSubTab = flags.networkSubTab,
@@ -177,6 +186,7 @@ class HostViewModel(
             selectedServer = snap.selectedServer,
             runningServerId = runningId,
             sustainedPerformancePreferred = snap.sustainedPerformancePreferred,
+            leanHostModeEnabled = snap.leanHostModeEnabled,
             serverDiskUsageById = flags.serverDiskUsageById,
             isProfileTransferBusy = flags.isProfileTransferBusy,
         )
@@ -185,6 +195,20 @@ class HostViewModel(
         started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = HostShellUiState(),
     )
+
+    fun onInitialOnboardingGateResolved(shouldShowOnboarding: Boolean) {
+        navFlags.value = navFlags.value.copy(
+            hasResolvedInitialOnboardingGate = true,
+            showOnboardingWizard = shouldShowOnboarding,
+        )
+    }
+
+    fun setOnboardingWizardVisible(visible: Boolean) {
+        navFlags.value = navFlags.value.copy(
+            hasResolvedInitialOnboardingGate = true,
+            showOnboardingWizard = visible,
+        )
+    }
 
     fun selectTab(tab: HostTab) {
         navFlags.value = navFlags.value.copy(
@@ -587,6 +611,8 @@ fun HostRootScreen(
         factory = ConsolePlayersViewModel.Factory(
             serverRepository = appContainer.serverRepository,
             serverManager = appContainer.serverManager,
+            cacheDir = appContainer.appContext.cacheDir,
+            fileArchiveManager = appContainer.fileArchiveManager,
         ),
     )
     val versionsViewModel: VersionsViewModel = viewModel(
@@ -634,6 +660,17 @@ fun HostRootScreen(
     val osSurvivalViewModel: OsSurvivalViewModel = viewModel(
         factory = OsSurvivalViewModel.Factory(
             serverRepository = appContainer.serverRepository,
+            rootfsDir = appContainer.prootRuntimeEngine.rootfsDir,
+            runtimeProvisioner = appContainer.runtimeProvisioner,
+        ),
+    )
+    val onboardingViewModel: OnboardingViewModel = viewModel(
+        factory = OnboardingViewModel.Factory(
+            serverRepository = appContainer.serverRepository,
+            runtimeProvisioner = appContainer.runtimeProvisioner,
+            prootRuntimeEngine = appContainer.prootRuntimeEngine,
+            bdsVersionManager = appContainer.bdsVersionManager,
+            worldsAndProfileManager = appContainer.worldsAndProfileManager,
         ),
     )
 
@@ -674,13 +711,36 @@ fun HostRootScreen(
     }
 
     LaunchedEffect(Unit) {
-        appContainer.serverRepository.ensureDefaultServerIfEmpty()
+        val shouldShowOnboarding = onboardingViewModel.resolveInitialGate()
+        hostViewModel.onInitialOnboardingGateResolved(shouldShowOnboarding)
     }
 
     LaunchedEffect(snackbarHostState) {
         hostViewModel.snackbarMessages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    if (!hostState.hasResolvedInitialOnboardingGate) {
+        Surface(
+            modifier = modifier.fillMaxSize(),
+            color = BedrockColors.GraphiteBase,
+        ) {}
+        return
+    }
+
+    if (hostState.showOnboardingWizard) {
+        OnboardingScreen(
+            viewModel = onboardingViewModel,
+            onCompleted = {
+                hostViewModel.setOnboardingWizardVisible(false)
+                dashboardViewModel.refreshEnvironment(context)
+            },
+            onShowMessage = hostViewModel::showSnackbar,
+            snackbarHostState = snackbarHostState,
+            modifier = modifier,
+        )
+        return
     }
 
     HostShellContent(
@@ -701,6 +761,7 @@ fun HostRootScreen(
                 sustainedPerformancePreferred = hostState.sustainedPerformancePreferred,
                 onToggleSustainedPerformance = hostViewModel::setSustainedPerformancePreferred,
                 onExit = { hostViewModel.setOledMode(false) },
+                leanHostModeEnabled = hostState.leanHostModeEnabled,
             )
         },
         tabContent = { innerPadding ->
@@ -738,6 +799,7 @@ fun HostRootScreen(
                         onNavigateToNetwork = { hostViewModel.selectTab(HostTab.NETWORK) },
                         onNavigateToOsSurvival = hostViewModel::openOsSurvivalGuide,
                         onShowMessage = hostViewModel::showSnackbar,
+                        onAutoEnterOled = { hostViewModel.setOledMode(true) },
                     )
 
                     HostTab.CONSOLE -> ConsoleAndPlayersScreen(
@@ -773,6 +835,14 @@ fun HostRootScreen(
                         networkViewModel = networkViewModel,
                         osSurvivalViewModel = osSurvivalViewModel,
                         onShowMessage = hostViewModel::showSnackbar,
+                        onOpenSetupWizard = {
+                            onboardingViewModel.prepareForManualRerun()
+                            hostViewModel.setOnboardingWizardVisible(true)
+                        },
+                        onOpenDiagnostics = {
+                            dashboardViewModel.refreshDiagnostics()
+                            hostViewModel.setDiagnosticsSheetVisible(true)
+                        },
                     )
                 }
             }
@@ -830,6 +900,8 @@ private fun NetworkHubScreen(
     networkViewModel: NetworkViewModel,
     osSurvivalViewModel: OsSurvivalViewModel,
     onShowMessage: (String) -> Unit,
+    onOpenSetupWizard: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -870,6 +942,8 @@ private fun NetworkHubScreen(
             NetworkSubTab.OS_SURVIVAL -> OsSurvivalScreen(
                 viewModel = osSurvivalViewModel,
                 onShowMessage = onShowMessage,
+                onOpenSetupWizard = onOpenSetupWizard,
+                onOpenDiagnostics = onOpenDiagnostics,
             )
         }
     }

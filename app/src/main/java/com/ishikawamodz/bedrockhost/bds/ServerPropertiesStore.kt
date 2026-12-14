@@ -93,9 +93,18 @@ data class ServerPropertiesDocument(
     }
 }
 
+enum class GameplayQuickPreset(
+    val displayName: String,
+    val subtitle: String,
+) {
+    SURVIVAL("Survival", "gamemode=survival, difficulty=normal, allow-cheats=false"),
+    CREATIVE("Creative", "gamemode=creative, difficulty=peaceful, allow-cheats=true"),
+    LIGHT("Light", "Low-RAM / Battery: view 12, tick 4, 6 players, snappy"),
+}
+
 /**
  * Lossless `server.properties` parser/writer with opt-in Vanilla-Safe performance presets
- * returning exact property diffs.
+ * and quick gameplay presets returning exact property diffs.
  */
 object ServerPropertiesStore {
 
@@ -147,22 +156,52 @@ object ServerPropertiesStore {
                 fos.write(content.toByteArray(StandardCharsets.UTF_8))
                 fos.fd.sync()
             }
-            try {
-                Files.move(
-                    tempFile.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: IOException) {
-                Files.move(
-                    tempFile.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
+            moveAtomically(tempFile, file)
         } finally {
             tempFile.delete()
+        }
+    }
+
+    /**
+     * Atomically copies an existing `server.properties` to `server.properties.bak`
+     * (temp file + fsync + atomic move) before atomically replacing `server.properties`.
+     */
+    fun writeAtomicWithBackup(file: File, document: ServerPropertiesDocument) {
+        val parent = file.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        if (file.isFile) {
+            val backupFile = File(parent ?: File("."), "${file.name}.bak")
+            val tempBackup = File(parent ?: File("."), "${backupFile.name}.tmp.${UUID.randomUUID()}")
+            try {
+                val existingBytes = file.readBytes()
+                FileOutputStream(tempBackup).use { fos ->
+                    fos.write(existingBytes)
+                    fos.fd.sync()
+                }
+                moveAtomically(tempBackup, backupFile)
+            } finally {
+                tempBackup.delete()
+            }
+        }
+        writeAtomic(file, document)
+    }
+
+    private fun moveAtomically(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: IOException) {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
         }
     }
 
@@ -176,6 +215,48 @@ object ServerPropertiesStore {
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    fun gameplayPresetOverrides(preset: GameplayQuickPreset): Map<String, String> = when (preset) {
+        GameplayQuickPreset.SURVIVAL -> linkedMapOf(
+            "gamemode" to "survival",
+            "difficulty" to "normal",
+            "allow-cheats" to "false",
+        )
+
+        GameplayQuickPreset.CREATIVE -> linkedMapOf(
+            "gamemode" to "creative",
+            "difficulty" to "peaceful",
+            "allow-cheats" to "true",
+        )
+
+        GameplayQuickPreset.LIGHT -> linkedMapOf(
+            "view-distance" to "12",
+            "tick-distance" to "4",
+            "max-players" to "6",
+            "compression-algorithm" to "snappy",
+            "compression-threshold" to "256",
+            "content-log-file-enabled" to "false",
+        )
+    }
+
+    fun previewGameplayPreset(
+        document: ServerPropertiesDocument,
+        preset: GameplayQuickPreset,
+    ): List<PropertyDiffEntry> {
+        val target = gameplayPresetOverrides(preset)
+        val diffs = mutableListOf<PropertyDiffEntry>()
+        for ((key, desired) in target) {
+            val current = document[key]
+            if (current != desired) {
+                diffs += PropertyDiffEntry(
+                    key = key,
+                    previousValue = current,
+                    newValue = desired,
+                )
+            }
+        }
+        return diffs
     }
 
     fun smartMaxThreads(cpuCores: Int): Int {
@@ -230,7 +311,7 @@ object ServerPropertiesStore {
         val doc = readFile(file)
         val (updated, diffs) = applyVanillaSafeOptimizations(doc, cpuCores)
         if (diffs.isNotEmpty()) {
-            writeAtomic(file, updated)
+            writeAtomicWithBackup(file, updated)
         }
         return diffs
     }

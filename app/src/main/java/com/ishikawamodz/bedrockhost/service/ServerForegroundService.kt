@@ -18,9 +18,13 @@ import androidx.core.app.NotificationManagerCompat
 import com.ishikawamodz.bedrockhost.BedrockHostApplication
 import com.ishikawamodz.bedrockhost.R
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
+import com.ishikawamodz.bedrockhost.core.model.DiagnosticsSanitizer
 import com.ishikawamodz.bedrockhost.core.model.NetworkMode
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
+import com.ishikawamodz.bedrockhost.network.PlayitTunnelConfig
+import com.ishikawamodz.bedrockhost.network.PlayitTunnelMode
+import com.ishikawamodz.bedrockhost.network.PortRange
 import com.ishikawamodz.bedrockhost.runtime.AndroidDnsServerProvider
 import com.ishikawamodz.bedrockhost.runtime.AndroidPosixOps
 import com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions
@@ -320,6 +324,20 @@ class ServerForegroundService : Service() {
                     options = payload.options,
                 )
                 startSucceeded = result.isSuccess
+                if (startSucceeded && appContainer != null) {
+                    val serverSettings = snap?.settingsFor(resolvedInstance.id)
+                    if (resolvedInstance.networkMode == NetworkMode.PLAYIT &&
+                        serverSettings?.autoStartPlayitOnBoot == true
+                    ) {
+                        launchAutoStartPlayitTunnel(
+                            appContainer = appContainer,
+                            manager = manager,
+                            instance = resolvedInstance,
+                            tunnelMode = serverSettings.playitTunnelMode,
+                            assignedUdpRangeRaw = serverSettings.playitAssignedUdpRange,
+                        )
+                    }
+                }
             } catch (t: CancellationException) {
                 throw t
             } catch (_: Throwable) {
@@ -336,6 +354,64 @@ class ServerForegroundService : Service() {
                 }
             } else {
                 stopGracefullyAndRelease()
+            }
+        }
+    }
+
+    private fun launchAutoStartPlayitTunnel(
+        appContainer: com.ishikawamodz.bedrockhost.AppContainer,
+        manager: ServerManager,
+        instance: ServerInstance,
+        tunnelMode: PlayitTunnelMode,
+        assignedUdpRangeRaw: String,
+    ) {
+        val playit = appContainer.playitTunnelManager
+        if (playit.status.value.running) return
+
+        serviceScope.launch {
+            try {
+                val hasSecret = withContext(Dispatchers.IO) { playit.hasConfiguredSecret() }
+                if (!hasSecret || playit.status.value.running) return@launch
+                val secret = withContext(Dispatchers.IO) { playit.readConfiguredSecretOrNull() }
+                if (secret.isNullOrBlank()) return@launch
+                val lanIp = withContext(Dispatchers.IO) {
+                    runCatching { appContainer.networkDiagnosticsManager.getActiveNetworkInfo().ipv4 }
+                        .getOrNull()
+                }
+                val assignedRange = if (tunnelMode == PlayitTunnelMode.DUAL_TUNNEL_TCP_AND_UDP_RANGE) {
+                    runCatching { PortRange.parse(assignedUdpRangeRaw) }.getOrNull()
+                } else {
+                    null
+                }
+                val config = PlayitTunnelConfig(
+                    secretKey = secret,
+                    mode = tunnelMode,
+                    localSignalingTcpPort = instance.ipv4Port,
+                    localLanIp = lanIp,
+                    assignedUdpRange = assignedRange,
+                )
+                playit.start(instance.networkMode, config)
+                    .onSuccess { backend ->
+                        manager.consoleBuffer.append(
+                            "[Host] Auto-started Playit.gg tunnel (${backend.name})",
+                            isErrorStream = false,
+                        )
+                    }
+                    .onFailure { err ->
+                        val sanitized = DiagnosticsSanitizer.sanitize(err.message ?: "unknown error")
+                        manager.consoleBuffer.append(
+                            "[Host] Playit.gg auto-start failed: $sanitized (BDS server remains running)",
+                            isErrorStream = false,
+                        )
+                    }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                val sanitized = DiagnosticsSanitizer.sanitize(t.message ?: "unexpected error")
+                manager.consoleBuffer.append(
+                    "[Host] Playit.gg auto-start error: $sanitized (BDS server remains running)",
+                    isErrorStream = false,
+                )
             }
         }
     }

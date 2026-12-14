@@ -2,6 +2,7 @@ package com.ishikawamodz.bedrockhost.ui.config
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -48,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.WindowInsetsRulers
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ishikawamodz.bedrockhost.bds.GameplayQuickPreset
 import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
 import com.ishikawamodz.bedrockhost.bds.PropertyLine
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
@@ -90,6 +93,7 @@ fun ConfigScreen(
                 .onFailure { onShowMessage(it.message ?: "Invalid property") }
         },
         onUpdateRawText = viewModel::updateRawText,
+        onStageGameplayPreset = viewModel::stageGameplayPreset,
         onSaveProperties = viewModel::saveProperties,
         onOpenVanillaSafePreview = viewModel::openVanillaSafePreview,
         onDismissVanillaSafePreview = viewModel::dismissVanillaSafePreview,
@@ -126,6 +130,7 @@ fun ConfigScreenContent(
     onSetForceNoSeccomp: (Boolean) -> Unit,
     onClearDynaCache: () -> Unit,
     modifier: Modifier = Modifier,
+    onStageGameplayPreset: (GameplayQuickPreset) -> Unit = {},
     filesContent: @Composable () -> Unit = {},
 ) {
     Column(
@@ -165,6 +170,7 @@ fun ConfigScreenContent(
                 onUpdateProperty = onUpdateProperty,
                 onAddCustomProperty = onAddCustomProperty,
                 onUpdateRawText = onUpdateRawText,
+                onStageGameplayPreset = onStageGameplayPreset,
                 onSaveProperties = onSaveProperties,
                 onOpenVanillaSafePreview = onOpenVanillaSafePreview,
             )
@@ -207,6 +213,7 @@ private fun PropertiesEditorSection(
     onUpdateProperty: (String, String) -> Unit,
     onAddCustomProperty: (String, String) -> Unit,
     onUpdateRawText: (String) -> Unit,
+    onStageGameplayPreset: (GameplayQuickPreset) -> Unit,
     onSaveProperties: () -> Unit,
     onOpenVanillaSafePreview: () -> Unit,
 ) {
@@ -270,6 +277,40 @@ private fun PropertiesEditorSection(
 
         item(key = "properties-toolbar") {
             SectionCard(modifier = Modifier.padding(bottom = 12.dp)) {
+                Text(
+                    text = "Quick Setup",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = BedrockColors.TextSecondary,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GameplayQuickPreset.entries.forEach { preset ->
+                        AssistChip(
+                            onClick = { onStageGameplayPreset(preset) },
+                            label = {
+                                Text(
+                                    text = preset.displayName,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                        )
+                    }
+                }
+                state.stagedPresetHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.CobaltAccent,
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     ConfigEditorMode.entries.forEachIndexed { index, mode ->
                         SegmentedButton(
@@ -328,6 +369,13 @@ private fun PropertiesEditorSection(
                             )
                         }
                     }
+                }
+                if (state.hasUnsavedChanges) {
+                    Text(
+                        text = "Safety copy kept as server.properties.bak on save.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BedrockColors.TextSecondary,
+                    )
                 }
                 if (state.isSelectedServerRunning) {
                     Text(

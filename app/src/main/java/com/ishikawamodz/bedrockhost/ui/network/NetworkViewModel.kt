@@ -455,6 +455,22 @@ class NetworkViewModel(
         }
     }
 
+    fun setAutoStartPlayitOnBoot(enabled: Boolean) {
+        val server = uiState.value.selectedServer ?: return
+        viewModelScope.launch {
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(autoStartPlayitOnBoot = enabled)
+            }
+            messages.trySend(
+                if (enabled) {
+                    "Playit.gg tunnel will auto-start when ${server.name} boots"
+                } else {
+                    "Disabled Playit.gg auto-start on server boot"
+                },
+            )
+        }
+    }
+
     fun updatePlayitPublicAddressDraft(address: String) {
         localState.update { it.copy(playitPublicAddressDraft = address) }
     }
