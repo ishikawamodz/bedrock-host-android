@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.runtime
 
+import com.ishikawamodz.bedrockhost.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -31,16 +32,28 @@ class ArtifactManifestTest {
             ArtifactManifest.PROOT_LOADER_BIONIC.sha256,
         )
         assertEquals(
-            "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf",
+            BuildConfig.ROOTFS_SHA256,
             ArtifactManifest.UBUNTU_ROOTFS_ARM64.sha256,
+        )
+        assertTrue(
+            ArtifactManifest.constantTimeHashEquals(
+                BuildConfig.ROOTFS_SHA256,
+                ArtifactManifest.UBUNTU_ROOTFS_ARM64.sha256,
+            ),
         )
         assertEquals(
             39_209_280L,
             ArtifactManifest.UBUNTU_ROOTFS_ARM64.expectedSizeBytes,
         )
         assertEquals(
-            "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538",
+            BuildConfig.PLAYIT_SHA256,
             ArtifactManifest.PLAYIT_DAEMON_ARM64.sha256,
+        )
+        assertTrue(
+            ArtifactManifest.constantTimeHashEquals(
+                BuildConfig.PLAYIT_SHA256,
+                ArtifactManifest.PLAYIT_DAEMON_ARM64.sha256,
+            ),
         )
         assertFalse(ArtifactManifest.PLAYIT_DAEMON_ARM64.required)
         assertTrue(ArtifactManifest.allAssets.all { it.downloadUrl?.startsWith("https://") == true })
@@ -48,13 +61,13 @@ class ArtifactManifestTest {
 
     @Test
     fun `constantTimeHashEquals validates 64-char lowercase hex and equality`() {
-        val digest = "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cdf"
+        val digest = "23bf8e134b518bcae2f1fb8cb3615841b15443f0560bc8e0a68a91ab2e4426ca"
         assertTrue(ArtifactManifest.constantTimeHashEquals(digest, digest))
         assertFalse(ArtifactManifest.constantTimeHashEquals(digest, digest.uppercase()))
         assertFalse(
             ArtifactManifest.constantTimeHashEquals(
                 digest,
-                "a2d57c47ded1e4dcf0beecf4cf37b244b5a6c09465799b35be2727022dac6cde",
+                "23bf8e134b518bcae2f1fb8cb3615841b15443f0560bc8e0a68a91ab2e4426cb",
             ),
         )
         assertFalse(ArtifactManifest.constantTimeHashEquals(digest, "short"))
