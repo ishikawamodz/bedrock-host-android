@@ -121,10 +121,30 @@ class AppContainer(context: Context) {
         )
     }
 
+    val serversRootDir: File by lazy {
+        File(appContext.filesDir, "servers")
+    }
+
     val serverRepository: ServerRepository by lazy {
         ServerRepository(
             store = DataStoreHostStateStore(appContext.hostPreferencesDataStore),
-            serversRootDir = File(appContext.filesDir, "servers"),
+            serversRootDir = serversRootDir,
+        )
+    }
+
+    val contentPackImporter: com.ishikawamodz.bedrockhost.storage.ContentPackImporter by lazy {
+        com.ishikawamodz.bedrockhost.storage.ContentPackImporter(
+            posixOps = AndroidPosixOps,
+            isServerActive = { serverId -> serverManager.isServerActive(serverId) },
+            isLiveLockedPath = { serverId, relativePath ->
+                serverManager.isLiveLockedPath(serverId, relativePath)
+            },
+        )
+    }
+
+    val worldBackupManager: com.ishikawamodz.bedrockhost.storage.WorldBackupManager by lazy {
+        com.ishikawamodz.bedrockhost.storage.WorldBackupManager(
+            posixOps = AndroidPosixOps,
         )
     }
 }

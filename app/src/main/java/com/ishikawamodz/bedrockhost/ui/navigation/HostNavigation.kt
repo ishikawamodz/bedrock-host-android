@@ -65,6 +65,8 @@ import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeDiagnosticsSheet
 import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeDiagnosticsUiState
 import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeSetupScreen
 import com.ishikawamodz.bedrockhost.ui.dashboard.RuntimeSetupUiState
+import com.ishikawamodz.bedrockhost.ui.files.FilesScreen
+import com.ishikawamodz.bedrockhost.ui.files.FilesViewModel
 import com.ishikawamodz.bedrockhost.ui.network.NetworkScreen
 import com.ishikawamodz.bedrockhost.ui.network.NetworkViewModel
 import com.ishikawamodz.bedrockhost.ui.oled.OledDeskHostScreen
@@ -450,6 +452,15 @@ fun HostRootScreen(
             },
         ),
     )
+    val filesViewModel: FilesViewModel = viewModel(
+        factory = FilesViewModel.Factory(
+            serverRepository = appContainer.serverRepository,
+            serverManager = appContainer.serverManager,
+            serversRootDir = appContainer.serversRootDir,
+            contentPackImporter = appContainer.contentPackImporter,
+            worldBackupManager = appContainer.worldBackupManager,
+        ),
+    )
     val networkViewModel: NetworkViewModel = viewModel(
         factory = NetworkViewModel.Factory(
             serverRepository = appContainer.serverRepository,
@@ -560,6 +571,12 @@ fun HostRootScreen(
                         viewModel = configViewModel,
                         contentPadding = innerPadding,
                         onShowMessage = hostViewModel::showSnackbar,
+                        filesContent = {
+                            FilesScreen(
+                                viewModel = filesViewModel,
+                                onShowMessage = hostViewModel::showSnackbar,
+                            )
+                        },
                     )
 
                     HostTab.NETWORK -> NetworkHubScreen(

@@ -392,18 +392,26 @@ class CrashWatchdogAndServerManagerTest {
             manager.startServer(srv, dir.absolutePath)
             kotlinx.coroutines.delay(50L)
             assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNACACHE"])
+            assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_WEAKBARRIER"])
             assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_BIGBLOCK"])
+            assertEquals("0", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_CALLRET"])
+            assertEquals("2", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_STRONGMEM"])
+            assertEquals("2", fakeEngine.capturedEnvs[1]["BOX64_DYNAREC_SAFEFLAGS"])
             assertTrue(manager.runtimeState.value.serverState is ServerState.Running)
             assertNull(manager.runtimeState.value.pendingRecovery)
             assertNull(manager.runtimeState.value.presetOverride)
             assertFalse(manager.runtimeState.value.dynaCacheDisabledForRecovery)
 
-            // Clean stop + third run returns to BALANCED + BOX64_DYNACACHE=1
+            // Clean stop + third run returns to BALANCED + BOX64_DYNACACHE=1 + WEAKBARRIER=1
             manager.stopServer()
             manager.startServer(srv, dir.absolutePath)
             kotlinx.coroutines.delay(50L)
             assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNACACHE"])
-            assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_BIGBLOCK"])
+            assertEquals("1", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_WEAKBARRIER"])
+            assertEquals("0", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_BIGBLOCK"])
+            assertEquals("0", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_CALLRET"])
+            assertEquals("2", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_STRONGMEM"])
+            assertEquals("2", fakeEngine.capturedEnvs[2]["BOX64_DYNAREC_SAFEFLAGS"])
             manager.stopServer()
             manager.shutdown()
         }

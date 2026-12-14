@@ -34,8 +34,9 @@ import java.nio.file.LinkOption
 import kotlin.coroutines.cancellation.CancellationException
 
 enum class ConfigSubSection(val label: String) {
-    PROPERTIES("server.properties"),
-    ENGINE_BOX64("Engine & Box64"),
+    PROPERTIES("Properties"),
+    FILES("Files"),
+    ENGINE_BOX64("Engine"),
 }
 
 enum class ConfigEditorMode(val label: String) {
