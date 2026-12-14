@@ -8,4 +8,5 @@
     <string name="notification_status_stopping">Stopping and saving world…</string>
     <string name="notification_action_stop">Stop</string>
     <string name="special_use_fgs_subtype">Persistent local Minecraft Bedrock Dedicated Server hosting with background network tunnel.</string>
+    <string name="saf_root_summary">Server files (live LevelDB write protection)</string>
 </resources>

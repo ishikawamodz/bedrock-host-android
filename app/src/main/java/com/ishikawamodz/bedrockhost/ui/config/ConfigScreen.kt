@@ -64,6 +64,7 @@ fun ConfigScreen(
     contentPadding: PaddingValues,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    filesContent: @Composable () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val serverId = state.selectedServer?.id
@@ -99,6 +100,7 @@ fun ConfigScreen(
         onSetLink2SymlinkEnabled = viewModel::setLink2SymlinkEnabled,
         onSetForceNoSeccomp = viewModel::setForceNoSeccomp,
         onClearDynaCache = viewModel::clearDynaCache,
+        filesContent = filesContent,
         modifier = modifier,
     )
 }
@@ -124,6 +126,7 @@ fun ConfigScreenContent(
     onSetForceNoSeccomp: (Boolean) -> Unit,
     onClearDynaCache: () -> Unit,
     modifier: Modifier = Modifier,
+    filesContent: @Composable () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -165,6 +168,8 @@ fun ConfigScreenContent(
                 onSaveProperties = onSaveProperties,
                 onOpenVanillaSafePreview = onOpenVanillaSafePreview,
             )
+
+            ConfigSubSection.FILES -> filesContent()
 
             ConfigSubSection.ENGINE_BOX64 -> EngineBox64Section(
                 state = state,
@@ -638,9 +643,9 @@ private fun EngineBox64Section(
                                 }
                                 val desc = when (preset) {
                                     Box64Preset.BALANCED ->
-                                        "Fastest safe — BIGBLOCK=1, STRONGMEM=2, WEAKBARRIER=1, DynaCache on"
+                                        "Fastest safe — STRONGMEM=2, SAFEFLAGS=2, WEAKBARRIER=1, DynaCache on"
                                     Box64Preset.SAFE ->
-                                        "Fallback recovery — BIGBLOCK=0, STRONGMEM=2, CALLRET=0, DynaCache off"
+                                        "Strict fallback — DynaCache off, WEAKBARRIER=0, strict FP/flags"
                                 }
                                 Text(
                                     text = desc,

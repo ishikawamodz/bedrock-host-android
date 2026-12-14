@@ -357,6 +357,115 @@ object BedrockIcons {
         }
     }
 
+    val Folder: ImageVector by lazy {
+        vector("Folder") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3f, 6f)
+                lineTo(9.5f, 6f)
+                lineTo(11.5f, 8.5f)
+                lineTo(21f, 8.5f)
+                lineTo(21f, 18.5f)
+                lineTo(3f, 18.5f)
+                close()
+            }
+        }
+    }
+
+    val FileText: ImageVector by lazy {
+        vector("FileText") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 3f)
+                lineTo(14f, 3f)
+                lineTo(18f, 7f)
+                lineTo(18f, 21f)
+                lineTo(6f, 21f)
+                close()
+                moveTo(14f, 3f)
+                lineTo(14f, 7f)
+                lineTo(18f, 7f)
+                moveTo(9f, 12f)
+                lineTo(15f, 12f)
+                moveTo(9f, 16f)
+                lineTo(13.5f, 16f)
+            }
+        }
+    }
+
+    val Lock: ImageVector by lazy {
+        vector("Lock") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 11f)
+                horizontalLineTo(18f)
+                verticalLineTo(20f)
+                horizontalLineTo(6f)
+                close()
+                moveTo(8.5f, 11f)
+                verticalLineTo(8f)
+                arcTo(3.5f, 3.5f, 0f, false, true, 15.5f, 8f)
+                verticalLineTo(11f)
+            }
+        }
+    }
+
+    val Upload: ImageVector by lazy {
+        vector("Upload") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 15f)
+                lineTo(12f, 4f)
+                moveTo(8f, 8f)
+                lineTo(12f, 4f)
+                lineTo(16f, 8f)
+                moveTo(4f, 16f)
+                verticalLineTo(19f)
+                horizontalLineTo(20f)
+                verticalLineTo(16f)
+            }
+        }
+    }
+
+    val Archive: ImageVector by lazy {
+        vector("Archive") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3f, 5f)
+                horizontalLineTo(21f)
+                verticalLineTo(9f)
+                horizontalLineTo(3f)
+                close()
+                moveTo(5f, 9f)
+                verticalLineTo(19f)
+                horizontalLineTo(19f)
+                verticalLineTo(9f)
+                moveTo(10f, 13f)
+                horizontalLineTo(14f)
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

@@ -211,6 +211,11 @@ class ServerManager(
         return adapter.updateConfig(serverDirectoryPath, patch)
     }
 
+    fun isServerActive(serverId: String): Boolean {
+        val snapshot = _runtimeState.value
+        return snapshot.isRunningOrStarting && snapshot.activeServer?.id == serverId
+    }
+
     fun isLiveLockedPath(serverId: String, relativePath: String): Boolean {
         val active = _runtimeState.value.activeServer ?: return false
         if (active.id != serverId) return false
