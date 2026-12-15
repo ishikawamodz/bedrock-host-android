@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -165,6 +166,8 @@ class ServerForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
     private var startOrRestartJob: Job? = null
+    private var prioritySecondPassJob: Job? = null
+    private var activatedRunKey: Pair<Long, Long>? = null
     private var isTransitioningStartOrRestart: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -233,6 +236,7 @@ class ServerForegroundService : Service() {
                 startOrRestartJob = null
                 stateObserverJob?.cancel()
                 stateObserverJob = null
+                teardownPriorityAndAutomation()
                 launchStartOrRestart(manager, payload, isRestart = true)
             }
 
@@ -242,6 +246,7 @@ class ServerForegroundService : Service() {
                 stateObserverJob?.cancel()
                 stateObserverJob = null
                 isTransitioningStartOrRestart = false
+                teardownPriorityAndAutomation()
                 serviceScope.launch {
                     manager.stopServer()
                     val playit = (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager
@@ -470,6 +475,7 @@ class ServerForegroundService : Service() {
         stateObserverJob?.cancel()
         stateObserverJob = null
         isTransitioningStartOrRestart = false
+        teardownPriorityAndAutomation()
         (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager?.let { playit ->
             if (playit.status.value.running) {
                 playit.stopInBackground()
@@ -519,6 +525,21 @@ class ServerForegroundService : Service() {
                             ),
                             port = port,
                         )
+                        val runKey = s.pid to s.startedAtEpochMs
+                        if (activatedRunKey != runKey) {
+                            activatedRunKey = runKey
+                            activatePriorityAndAutomationForRun(
+                                manager = manager,
+                                runKey = runKey,
+                                rootChildPid = s.pid,
+                                runtimeState = runtimeState,
+                            )
+                        } else {
+                            (application as? BedrockHostApplication)
+                                ?.appContainer
+                                ?.serverAutomationController
+                                ?.onRuntimeStateChanged(runtimeState)
+                        }
                     }
                     ServerState.Stopping -> {
                         sawActiveState = true
@@ -540,7 +561,89 @@ class ServerForegroundService : Service() {
         }
     }
 
+    private fun activatePriorityAndAutomationForRun(
+        manager: ServerManager,
+        runKey: Pair<Long, Long>,
+        rootChildPid: Long,
+        runtimeState: ServerRuntimeState,
+    ) {
+        prioritySecondPassJob?.cancel()
+        prioritySecondPassJob = null
+        val appContainer = (application as? BedrockHostApplication)?.appContainer ?: return
+
+        serviceScope.launch {
+            val snap = try {
+                appContainer.serverRepository.snapshot.first()
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: Throwable) {
+                null
+            } ?: return@launch
+
+            if (activatedRunKey != runKey) return@launch
+
+            val focusConfig = FocusPriorityConfig(
+                focusPriorityModeEnabled = snap.focusPriorityModeEnabled,
+                focusAutoDndEnabled = snap.focusAutoDndEnabled,
+                rootPriorityBoostEnabled = snap.rootPriorityBoostEnabled,
+                rootPinBigCoresEnabled = snap.rootPinBigCoresEnabled,
+                rootTrimBackgroundAppsEnabled = snap.rootTrimBackgroundAppsEnabled,
+            )
+
+            if (focusConfig.focusPriorityModeEnabled) {
+                appContainer.hostPriorityController.activate(
+                    config = focusConfig,
+                    rootChildPid = rootChildPid,
+                    consoleBuffer = manager.consoleBuffer,
+                    isSecondPass = false,
+                )
+                if (focusConfig.rootPriorityBoostEnabled && activatedRunKey == runKey) {
+                    prioritySecondPassJob = serviceScope.launch {
+                        delay(2_500L)
+                        if (activatedRunKey == runKey) {
+                            appContainer.hostPriorityController.activate(
+                                config = focusConfig,
+                                rootChildPid = rootChildPid,
+                                consoleBuffer = manager.consoleBuffer,
+                                isSecondPass = true,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (activatedRunKey != runKey) return@launch
+
+            val latestRuntime = manager.runtimeState.value
+            val activeServer = latestRuntime.activeServer ?: runtimeState.activeServer
+            val activeDir = latestRuntime.activeServerDirectory ?: runtimeState.activeServerDirectory
+            if (activeServer != null && !activeDir.isNullOrBlank()) {
+                val settings = snap.settingsFor(activeServer.id)
+                val autoConfig = ServerAutomationConfig(
+                    serverId = activeServer.id,
+                    serverDir = File(activeDir),
+                    scheduledHotBackupIntervalHours = settings.scheduledHotBackupIntervalHours,
+                    autoStopIdleMinutes = settings.autoStopIdleMinutes,
+                )
+                appContainer.serverAutomationController.start(
+                    config = autoConfig,
+                    initialRuntimeState = latestRuntime,
+                )
+            }
+        }
+    }
+
+    private fun teardownPriorityAndAutomation() {
+        activatedRunKey = null
+        prioritySecondPassJob?.cancel()
+        prioritySecondPassJob = null
+        val appContainer = (application as? BedrockHostApplication)?.appContainer ?: return
+        appContainer.serverAutomationController.stop()
+        appContainer.hostPriorityController.deactivate()
+    }
+
     private fun stopGracefullyAndRelease() {
+        teardownPriorityAndAutomation()
         releaseHostingLocks()
         androidx.core.app.ServiceCompat.stopForeground(
             this,

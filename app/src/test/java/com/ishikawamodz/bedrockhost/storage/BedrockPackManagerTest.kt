@@ -189,4 +189,99 @@ class BedrockPackManagerTest {
             val bpRefsAfterDelete = manager.readWorldPackReferences(File(worldDir, "world_behavior_packs.json"))
             assertTrue(bpRefsAfterDelete.isEmpty())
         }
+
+    @Test
+    fun `scans and toggles world-embedded packs, scopes deletion to owning world only, and sanitizes malformed level-name`() =
+        runTest {
+            val serversRoot = tempFolder.newFolder("servers-world-scoped")
+            val srv = File(serversRoot, "srv-ws").apply { mkdirs() }
+            // Malformed level-name in server.properties must safely fall back without escaping
+            File(srv, "server.properties").writeText("level-name=../escape_attempt\n")
+
+            val worldA = File(srv, "worlds/WorldA").apply { mkdirs() }
+            val worldB = File(srv, "worlds/WorldB").apply { mkdirs() }
+
+            val sharedUuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            val rpUuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+            // Root-level behavior pack with sharedUuid used by WorldB
+            val rootBp = File(srv, "behavior_packs/root_shared_bp").apply { mkdirs() }
+            File(rootBp, "manifest.json").writeText(
+                """
+                {
+                  "format_version": 2,
+                  "header": { "name": "Root Shared BP", "uuid": "$sharedUuid", "version": [1, 0, 0] },
+                  "modules": [{ "type": "data", "uuid": "10000000-0000-0000-0000-000000000001" }]
+                }
+                """.trimIndent(),
+            )
+            File(worldB, "world_behavior_packs.json").writeText(
+                """[{"pack_id": "$sharedUuid", "version": [1, 0, 0]}]""",
+            )
+
+            // World-embedded behavior & resource packs inside WorldA
+            val worldABp = File(worldA, "behavior_packs/embedded_bp").apply { mkdirs() }
+            File(worldABp, "manifest.json").writeText(
+                """
+                {
+                  "format_version": 2,
+                  "header": { "name": "WorldA Embedded BP", "uuid": "$sharedUuid", "version": [1, 0, 0] },
+                  "modules": [{ "type": "data", "uuid": "10000000-0000-0000-0000-000000000002" }]
+                }
+                """.trimIndent(),
+            )
+            val worldARp = File(worldA, "resource_packs/embedded_rp").apply { mkdirs() }
+            File(worldARp, "manifest.json").writeText(
+                """
+                {
+                  "format_version": 2,
+                  "header": { "name": "WorldA Embedded RP", "uuid": "$rpUuid", "version": [2, 0, 0] },
+                  "modules": [{ "type": "resources", "uuid": "10000000-0000-0000-0000-000000000003" }]
+                }
+                """.trimIndent(),
+            )
+
+            val guard = ServerPathGuard(serversRootDir = serversRoot)
+            val manager = BedrockPackManager(pathGuard = guard, ioDispatcher = Dispatchers.Unconfined)
+
+            // Malformed level-name safely falls back to DEFAULT_WORLD_NAME for activeWorldName
+            val invDefault = manager.listInstalledPacks("srv-ws").getOrThrow()
+            assertEquals(BedrockPackManager.DEFAULT_WORLD_NAME, invDefault.activeWorldName)
+            assertEquals("WorldA", invDefault.targetWorldName)
+
+            val invA = manager.listInstalledPacks("srv-ws", targetWorldFolder = "WorldA").getOrThrow()
+            val embeddedBp = invA.packs.first { it.relativePath == "worlds/WorldA/behavior_packs/embedded_bp" }
+            val embeddedRp = invA.packs.first { it.relativePath == "worlds/WorldA/resource_packs/embedded_rp" }
+            val rootCopy = invA.packs.first { it.relativePath == "behavior_packs/root_shared_bp" }
+
+            assertTrue(embeddedBp.isWorldScopedPack)
+            assertEquals("WorldA", embeddedBp.owningWorldFolder)
+            assertTrue(embeddedRp.isWorldScopedPack)
+            assertEquals("WorldA", embeddedRp.owningWorldFolder)
+            assertFalse(rootCopy.isWorldScopedPack)
+            assertEquals(null, rootCopy.owningWorldFolder)
+
+            // Toggle embedded BP and RP ON in WorldA
+            manager.setPackEnabled("srv-ws", "WorldA", embeddedBp, enabled = true).getOrThrow()
+            manager.setPackEnabled("srv-ws", "WorldA", embeddedRp, enabled = true).getOrThrow()
+            assertEquals(
+                1,
+                manager.readWorldPackReferences(File(worldA, "world_behavior_packs.json")).size,
+            )
+            assertEquals(
+                1,
+                manager.readWorldPackReferences(File(worldA, "world_resource_packs.json")).size,
+            )
+
+            // Delete world-scoped embedded BP -> strips UUID ONLY from WorldA, NEVER WorldB!
+            manager.deleteCustomPack("srv-ws", embeddedBp, isServerRunning = false).getOrThrow()
+            assertFalse(worldABp.exists())
+            assertTrue(
+                "WorldA JSON must have embedded pack UUID stripped",
+                manager.readWorldPackReferences(File(worldA, "world_behavior_packs.json")).isEmpty(),
+            )
+            val worldBRefs = manager.readWorldPackReferences(File(worldB, "world_behavior_packs.json"))
+            assertEquals("WorldB JSON must remain untouched", 1, worldBRefs.size)
+            assertEquals(sharedUuid, worldBRefs[0].packId)
+        }
 }

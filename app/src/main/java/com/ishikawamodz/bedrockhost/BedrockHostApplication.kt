@@ -183,6 +183,26 @@ class AppContainer(context: Context) {
             posixOps = AndroidPosixOps,
         )
     }
+
+    val hostPriorityController: com.ishikawamodz.bedrockhost.service.HostPriorityController by lazy {
+        com.ishikawamodz.bedrockhost.service.HostPriorityController(
+            dndPolicyController = com.ishikawamodz.bedrockhost.service.AndroidDndPolicyController(appContext),
+        )
+    }
+
+    val serverAutomationController: com.ishikawamodz.bedrockhost.service.ServerAutomationController by lazy {
+        com.ishikawamodz.bedrockhost.service.ServerAutomationController(
+            runHotBackup = { _, serverDir ->
+                worldBackupManager.createHotBackup(serverDir, serverManager)
+            },
+            requestGracefulStop = {
+                serverManager.stopServer()
+            },
+            logToConsole = { line ->
+                serverManager.consoleBuffer.append(line, isErrorStream = false)
+            },
+        )
+    }
 }
 
 class BedrockHostApplication : Application() {

@@ -16,8 +16,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
 import com.ishikawamodz.bedrockhost.runtime.ArtifactManifest
+import com.ishikawamodz.bedrockhost.service.ServerAutomationController
 import com.ishikawamodz.bedrockhost.ui.components.BedrockIcons
 import com.ishikawamodz.bedrockhost.ui.components.SectionCard
 import com.ishikawamodz.bedrockhost.ui.components.StatusPill
@@ -71,6 +75,12 @@ fun OsSurvivalScreen(
         viewModel.refreshSystemStatus(context)
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.messageEvents.collect { msg ->
+            onShowMessage(msg)
+        }
+    }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshSystemStatus(context)
     }
@@ -81,6 +91,7 @@ fun OsSurvivalScreen(
         sustainedPerformanceSupported = sustainedSupported,
         onOpenBatterySettings = { SystemSettingsHelper.openBatteryOptimizationSettings(context) },
         onOpenNotificationSettings = { SystemSettingsHelper.openAppNotificationSettings(context) },
+        onOpenDndPolicySettings = { SystemSettingsHelper.openNotificationPolicyAccessSettings(context) },
         onOpenDeveloperOptions = { SystemSettingsHelper.openDeveloperOptions(context) },
         onCopyCommand = { label, cmd ->
             if (copyToClipboard(context, label, cmd)) {
@@ -90,6 +101,14 @@ fun OsSurvivalScreen(
         onToggleLeanHostMode = viewModel::setLeanHostModeEnabled,
         onToggleAutoOledOnStart = viewModel::setAutoOledOnServerStart,
         onToggleSustainedPerformance = viewModel::setSustainedPerformancePreferred,
+        onToggleFocusPriorityMode = viewModel::setFocusPriorityModeEnabled,
+        onToggleFocusAutoDnd = viewModel::setFocusAutoDndEnabled,
+        onToggleRootPriorityBoost = viewModel::setRootPriorityBoostEnabled,
+        onTestRootAccess = viewModel::testRootAccess,
+        onToggleRootPinBigCores = viewModel::setRootPinBigCoresEnabled,
+        onToggleRootTrimBackgroundApps = viewModel::setRootTrimBackgroundAppsEnabled,
+        onSelectScheduledBackupHours = viewModel::setScheduledHotBackupIntervalHours,
+        onSelectAutoStopIdleMinutes = viewModel::setAutoStopIdleMinutes,
         onOpenSetupWizard = onOpenSetupWizard,
         onOpenDiagnostics = onOpenDiagnostics,
         modifier = modifier,
@@ -106,9 +125,18 @@ fun OsSurvivalContent(
     onCopyCommand: (label: String, command: String) -> Unit,
     modifier: Modifier = Modifier,
     sustainedPerformanceSupported: Boolean = false,
+    onOpenDndPolicySettings: () -> Unit = {},
     onToggleLeanHostMode: (Boolean) -> Unit = {},
     onToggleAutoOledOnStart: (Boolean) -> Unit = {},
     onToggleSustainedPerformance: (Boolean) -> Unit = {},
+    onToggleFocusPriorityMode: (Boolean) -> Unit = {},
+    onToggleFocusAutoDnd: (Boolean) -> Unit = {},
+    onToggleRootPriorityBoost: (Boolean) -> Unit = {},
+    onTestRootAccess: () -> Unit = {},
+    onToggleRootPinBigCores: (Boolean) -> Unit = {},
+    onToggleRootTrimBackgroundApps: (Boolean) -> Unit = {},
+    onSelectScheduledBackupHours: (Int) -> Unit = {},
+    onSelectAutoStopIdleMinutes: (Int) -> Unit = {},
     onOpenSetupWizard: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
 ) {
@@ -440,6 +468,245 @@ fun OsSurvivalContent(
                         checked = state.sustainedPerformancePreferred,
                         onCheckedChange = onToggleSustainedPerformance,
                     )
+                }
+            }
+        }
+
+        item(key = "focus-priority-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Focus & Priority Mode",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    StatusPill(
+                        text = if (state.focusPriorityModeEnabled) "Armed" else "Off",
+                        containerColor = if (state.focusPriorityModeEnabled) {
+                            BedrockColors.OnlineContainer
+                        } else {
+                            BedrockColors.GraphiteElevated
+                        },
+                        borderColor = if (state.focusPriorityModeEnabled) {
+                            BedrockColors.StatusOnline
+                        } else {
+                            BedrockColors.GraphiteBorder
+                        },
+                        textColor = if (state.focusPriorityModeEnabled) {
+                            BedrockColors.StatusOnline
+                        } else {
+                            BedrockColors.TextSecondary
+                        },
+                    )
+                }
+
+                HostTuningSwitchRow(
+                    title = "Focus Mode",
+                    subtitle = "Activates Lean Host optimizations plus optional Auto-DND and Root OS priority actions while hosting.",
+                    checked = state.focusPriorityModeEnabled,
+                    onCheckedChange = onToggleFocusPriorityMode,
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HostTuningSwitchRow(
+                    title = "Auto-DND",
+                    subtitle = "Silences distractions while BDS is running and restores your previous Do Not Disturb state on stop.",
+                    checked = state.focusAutoDndEnabled,
+                    onCheckedChange = onToggleFocusAutoDnd,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LiveStatusBadge(
+                        text = if (state.status.dndAccessGranted) "DND Access Granted" else "DND Access Needed",
+                        ok = state.status.dndAccessGranted,
+                    )
+                    OutlinedButton(onClick = onOpenDndPolicySettings) {
+                        Text(
+                            text = if (state.status.dndAccessGranted) "Settings" else "Grant",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HostTuningSwitchRow(
+                    title = "Root OS Priority Boost",
+                    subtitle = "Optional su boost: renice -10, ionice, oom_score_adj -200 on PRoot/Box64/BDS. Zero su calls unless enabled or tested.",
+                    checked = state.rootPriorityBoostEnabled,
+                    onCheckedChange = onToggleRootPriorityBoost,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val rootStatusLabel = when {
+                        state.isTestingRoot -> "Testing su…"
+                        state.rootProbeResult == true -> "Root Verified (uid=0)"
+                        state.rootProbeResult == false -> "Root Unavailable"
+                        else -> "Not Tested"
+                    }
+                    StatusPill(
+                        text = rootStatusLabel,
+                        containerColor = when (state.rootProbeResult) {
+                            true -> BedrockColors.OnlineContainer
+                            false -> BedrockColors.WarningContainer
+                            null -> BedrockColors.GraphiteElevated
+                        },
+                        borderColor = when (state.rootProbeResult) {
+                            true -> BedrockColors.StatusOnline
+                            false -> BedrockColors.StatusWarning
+                            null -> BedrockColors.GraphiteBorder
+                        },
+                        textColor = when (state.rootProbeResult) {
+                            true -> BedrockColors.StatusOnline
+                            false -> BedrockColors.StatusWarning
+                            null -> BedrockColors.TextSecondary
+                        },
+                    )
+                    OutlinedButton(
+                        onClick = onTestRootAccess,
+                        enabled = !state.isTestingRoot,
+                    ) {
+                        Text(
+                            text = if (state.isTestingRoot) "Testing…" else "Test Root",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = state.rootPriorityBoostEnabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HostTuningSwitchRow(
+                            title = "Big-Core Pinning",
+                            subtitle = "Pins Box64 and BDS threads to performance cores on heterogeneous big.LITTLE SoCs via taskset.",
+                            checked = state.rootPinBigCoresEnabled,
+                            onCheckedChange = onToggleRootPinBigCores,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HostTuningSwitchRow(
+                            title = "Trim Background Apps",
+                            subtitle = "Runs 'am kill-all' once on server start to reclaim cached background RAM.",
+                            checked = state.rootTrimBackgroundAppsEnabled,
+                            onCheckedChange = onToggleRootTrimBackgroundApps,
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "server-automation-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Automation",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!state.selectedServerName.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusPill(
+                            text = state.selectedServerName,
+                            containerColor = BedrockColors.GraphiteElevated,
+                            borderColor = BedrockColors.GraphiteBorder,
+                            textColor = BedrockColors.TextSecondary,
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Scheduled Hot Backup",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = BedrockColors.TextPrimary,
+                    )
+                    Text(
+                        text = "Runs a BDS hot backup on interval only when players have joined since the last backup.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.TextSecondary,
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(
+                            items = ServerAutomationController.SCHEDULED_BACKUP_HOUR_PRESETS,
+                            key = { hours -> "backup-$hours" },
+                        ) { hours ->
+                            FilterChip(
+                                selected = state.scheduledHotBackupIntervalHours == hours,
+                                onClick = { onSelectScheduledBackupHours(hours) },
+                                label = {
+                                    Text(
+                                        text = if (hours == 0) "Off" else "${hours}h",
+                                        style = BedrockNumericStyles.labelNumeric,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Idle Auto-Stop",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = BedrockColors.TextPrimary,
+                    )
+                    Text(
+                        text = "Gracefully stops the server after staying empty with 0 online players.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.TextSecondary,
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(
+                            items = ServerAutomationController.AUTO_STOP_IDLE_MINUTE_PRESETS,
+                            key = { minutes -> "idle-$minutes" },
+                        ) { minutes ->
+                            FilterChip(
+                                selected = state.autoStopIdleMinutes == minutes,
+                                onClick = { onSelectAutoStopIdleMinutes(minutes) },
+                                label = {
+                                    Text(
+                                        text = if (minutes == 0) "Off" else "${minutes}m",
+                                        style = BedrockNumericStyles.labelNumeric,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

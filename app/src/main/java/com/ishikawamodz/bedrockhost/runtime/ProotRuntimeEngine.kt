@@ -260,6 +260,8 @@ class ProotRuntimeEngine(
         check(rootfsServer.isDirectory && rootfsBox64Cache.isDirectory) {
             "Failed to prepare rootfs runtime directories"
         }
+        posixOps.chmod(box64CacheDir.absolutePath, MODE_TMP_WORLD)
+        posixOps.chmod(rootfsBox64Cache.absolutePath, MODE_TMP_WORLD)
         posixOps.chmod(rootfsTmp.absolutePath, MODE_TMP_WORLD)
         posixOps.chmod(rootfsDevShm.absolutePath, MODE_TMP_WORLD)
 

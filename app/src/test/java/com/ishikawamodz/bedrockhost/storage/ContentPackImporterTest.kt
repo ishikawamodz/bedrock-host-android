@@ -223,4 +223,51 @@ class ContentPackImporterTest {
         // Zero temp staging folders left behind
         assertTrue(serversRoot.listFiles()?.none { it.name.startsWith(".import-") } == true)
     }
+
+    @Test
+    fun `imports mcpack with UTF-8 BOM, JSONC comments, trailing comma, and en_US lang pack name`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers-jsonc")
+        val serverDir = File(serversRoot, "srv-jsonc").apply { mkdirs() }
+        val importer = ContentPackImporter(
+            posixOps = JvmPosixOps(),
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val jsoncManifest = ("\uFEFF{\n" +
+            "  // Single-line comment with url https://example.com\n" +
+            "  \"format_version\": 2,\n" +
+            "  /* Multi-line\n" +
+            "     block comment */\n" +
+            "  \"header\": {\n" +
+            "    \"name\": \"pack.name\",\n" +
+            "    \"description\": \"pack.description\",\n" +
+            "    \"uuid\": \"55555555-5555-5555-5555-555555555555\",\n" +
+            "    \"version\": [1, 4, 0],\n" +
+            "  },\n" +
+            "  \"modules\": [\n" +
+            "    { \"type\": \"data\", \"uuid\": \"66666666-6666-6666-6666-666666666666\", \"version\": [1, 4, 0], },\n" +
+            "  ],\n" +
+            "}\n").toByteArray(StandardCharsets.UTF_8)
+
+        val langBytes = ("pack.name=§l§6Dragon §rQuests##comment\n" +
+            "pack.description=Adds dragons\n").toByteArray(StandardCharsets.UTF_8)
+
+        val mcpack = writeZipFile(
+            "dragon_quests.mcpack",
+            mapOf(
+                "manifest.json" to jsoncManifest,
+                "texts/en_US.lang" to langBytes,
+                "functions/init.mcfunction" to "say dragons\n".toByteArray(),
+            ),
+        )
+
+        val res = importer.importArchive(mcpack, "dragon_quests.mcpack", "srv-jsonc", serverDir)
+        assertTrue("Expected JSONC+BOM+lang import to succeed: ${res.exceptionOrNull()}", res.isSuccess)
+        val item = res.getOrThrow().items.single()
+        assertEquals(ImportedContentType.BEHAVIOR_PACK, item.type)
+        assertEquals("Dragon Quests", item.displayName)
+        assertEquals("behavior_packs/Dragon Quests", item.destinationPath)
+        assertEquals("55555555-5555-5555-5555-555555555555", item.uuid)
+        assertTrue(File(serverDir, "behavior_packs/Dragon Quests/functions/init.mcfunction").isFile)
+    }
 }

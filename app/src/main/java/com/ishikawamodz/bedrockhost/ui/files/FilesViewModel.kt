@@ -278,6 +278,13 @@ class FilesViewModel(
             "toml",
             "csv",
             "mcmeta",
+            "wlist",
+            "html",
+            "htm",
+            "xml",
+            "sh",
+            "bat",
+            "env",
         )
 
         fun isEditableTextFile(fileName: String, sizeBytes: Long): Boolean {

@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
-import org.apache.commons.compress.archivers.zip.ZipFile
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -299,8 +298,8 @@ class WorldsAndProfileManager(
      * `levelname.txt`, etc. directly at the **ZIP root** (never nested under `worlds/<world>/`).
      *
      * When the server is running and [worldFolderName] is the active world, delegates to
-     * [WorldBackupManager.createHotBackup] (`save hold` -> `save query` -> `save resume`),
-     * then strips the `worlds/<worldFolderName>/` prefix to the ZIP root.
+     * [WorldBackupManager.createHotWorldSnapshotToFile] (`save hold` -> `save query` -> `save resume`)
+     * directly into the staged `.mcworld` without polluting `<serverDir>/backups/`.
      */
     suspend fun prepareWorldExportArchive(
         serverId: String,
@@ -328,12 +327,12 @@ class WorldsAndProfileManager(
             if (running && safeName == activeLevel) {
                 val manager = serverManager
                     ?: throw IllegalStateException("Server manager required for live world hot export")
-                val hotBackup = worldBackupManager.createHotBackup(serverDir, manager).getOrThrow()
-                repackWorldBackupToMcworldRoot(
-                    backupZip = hotBackup.entry.file,
-                    worldFolderName = safeName,
-                    outputMcworld = outFile,
-                )
+                worldBackupManager.createHotWorldSnapshotToFile(
+                    serverDir = serverDir,
+                    serverManager = manager,
+                    targetWorldFolderName = safeName,
+                    outputZipFile = outFile,
+                ).getOrThrow()
             } else {
                 zipDirectoryAtRoot(
                     sourceDir = worldDoc.file,
@@ -509,67 +508,6 @@ class WorldsAndProfileManager(
             Result.failure(t)
         } finally {
             deleteTreeNoFollow(stagingDir)
-        }
-    }
-
-    private suspend fun repackWorldBackupToMcworldRoot(
-        backupZip: File,
-        worldFolderName: String,
-        outputMcworld: File,
-    ) {
-        val prefix = "$WORLDS_DIR/$worldFolderName/"
-        val buffer = ByteArray(IO_BUFFER_BYTES)
-        var copiedEntries = 0
-        var totalBytes = 0L
-
-        FileOutputStream(outputMcworld).use { fos ->
-            ZipArchiveOutputStream(fos).use { zos ->
-                ZipFile.builder().setFile(backupZip).get().use { zf ->
-                    val entries = zf.entries
-                    while (entries.hasMoreElements()) {
-                        currentCoroutineContext().ensureActive()
-                        val entry = entries.nextElement()
-                        if (entry.isUnixSymlink) continue
-                        val normalized = entry.name.replace('\\', '/').trimStart('/')
-                        if (!normalized.startsWith(prefix)) continue
-                        val stripped = normalized.removePrefix(prefix)
-                        if (stripped.isEmpty()) continue
-                        if (stripped.contains("..") || stripped.contains('\u0000')) continue
-
-                        if (entry.isDirectory || stripped.endsWith("/")) {
-                            val dirName = if (stripped.endsWith("/")) stripped else "$stripped/"
-                            zos.putArchiveEntry(ZipArchiveEntry(dirName))
-                            zos.closeArchiveEntry()
-                        } else {
-                            val outEntry = ZipArchiveEntry(stripped).apply {
-                                if (entry.size >= 0L) size = entry.size
-                            }
-                            zos.putArchiveEntry(outEntry)
-                            zf.getInputStream(entry).use { input ->
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    if (read == 0) continue
-                                    totalBytes += read
-                                    if (totalBytes > limits.maxTotalBytes) {
-                                        throw ArchiveSecurityException("World export exceeds max size cap")
-                                    }
-                                    zos.write(buffer, 0, read)
-                                }
-                            }
-                            zos.closeArchiveEntry()
-                            copiedEntries += 1
-                        }
-                    }
-                }
-                zos.finish()
-                zos.flush()
-                fos.fd.sync()
-            }
-        }
-        if (copiedEntries == 0) {
-            throw IOException("Hot backup did not contain any files for world '$worldFolderName'")
         }
     }
 

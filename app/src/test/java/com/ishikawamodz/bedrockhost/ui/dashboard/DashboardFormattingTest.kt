@@ -161,5 +161,69 @@ class DashboardFormattingTest {
             ),
         )
         assertFalse(stoppingLean.isLeanHostActive)
+
+        // focusPriorityModeEnabled also activates isLeanHostActive while selected server is active
+        val runningFocus = defaultState.copy(
+            focusPriorityModeEnabled = true,
+            runtimeState = com.ishikawamodz.bedrockhost.service.ServerRuntimeState(
+                activeServer = server,
+                serverState = com.ishikawamodz.bedrockhost.core.model.ServerState.Running(
+                    pid = 13L,
+                    startedAtEpochMs = 3_000L,
+                    onlinePlayers = 0,
+                    maxPlayers = 10,
+                ),
+            ),
+        )
+        assertTrue(runningFocus.isLeanHostActive)
+        assertFalse(defaultState.copy(focusPriorityModeEnabled = true).isLeanHostActive)
+    }
+
+    @Test
+    fun `sameDeviceAddress returns 127_0_0_1 with selected server port and default 19132`() {
+        assertEquals("127.0.0.1:19132", DashboardUiState().sameDeviceAddress)
+        val customServer = ServerInstance(
+            id = "srv-port",
+            name = "Custom Port",
+            ipv4Port = 19150,
+            createdAtEpochMs = 1_000L,
+        )
+        assertEquals("127.0.0.1:19150", DashboardUiState(selectedServer = customServer).sameDeviceAddress)
+    }
+
+    @Test
+    fun `filterMeaningfulMiniLogLines skips decorative separator banners and falls back when only banners exist`() {
+        fun line(seq: Long, text: String) = com.ishikawamodz.bedrockhost.service.ConsoleLine(
+            sequenceId = seq,
+            timestampEpochMs = 1_000L + seq,
+            text = text,
+            isErrorStream = false,
+            tag = com.ishikawamodz.bedrockhost.service.ConsoleLineTag.GENERAL,
+        )
+
+        val mixed = listOf(
+            line(1, "Starting Server"),
+            line(2, "############"),
+            line(3, "   "),
+            line(4, "IPv4 supported, port: 19132"),
+            line(5, "============"),
+            line(6, "Server started."),
+            line(7, "------------"),
+            line(8, "  *** ___ ###  "),
+        )
+        val filtered = filterMeaningfulMiniLogLines(mixed, maxLines = 3)
+        assertEquals(
+            listOf("Starting Server", "IPv4 supported, port: 19132", "Server started."),
+            filtered.map { it.text },
+        )
+
+        val onlyBanners = listOf(
+            line(1, "#####"),
+            line(2, "====="),
+            line(3, "-----"),
+            line(4, "*****"),
+        )
+        val fallback = filterMeaningfulMiniLogLines(onlyBanners, maxLines = 3)
+        assertEquals(listOf("=====", "-----", "*****"), fallback.map { it.text })
     }
 }

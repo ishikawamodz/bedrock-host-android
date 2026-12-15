@@ -118,6 +118,7 @@ data class DashboardUiState(
     val lanIpDrift: LanIpDriftResult? = null,
     val notificationsEnabled: Boolean = true,
     val leanHostModeEnabled: Boolean = false,
+    val focusPriorityModeEnabled: Boolean = false,
     val autoOledOnServerStart: Boolean = false,
 ) {
     val activeSelectedServerIsRunningOrStarting: Boolean
@@ -125,7 +126,7 @@ data class DashboardUiState(
             (runtimeState.activeServer?.id == selectedServer?.id)
 
     val isLeanHostActive: Boolean
-        get() = leanHostModeEnabled &&
+        get() = (leanHostModeEnabled || focusPriorityModeEnabled) &&
             selectedServer != null &&
             runtimeState.activeServer?.id == selectedServer.id &&
             (runtimeState.serverState is ServerState.Preparing ||
@@ -187,6 +188,9 @@ data class DashboardUiState(
                 NetworkMode.PLAYIT -> true
             }
         }
+
+    val sameDeviceAddress: String
+        get() = "127.0.0.1:${selectedServer?.ipv4Port ?: 19132}"
 
     val activeAddress: String
         get() {
@@ -324,6 +328,7 @@ class DashboardViewModel(
             lanIpDrift = probe.lanIpDrift,
             notificationsEnabled = probe.notificationsEnabled,
             leanHostModeEnabled = storeSnap.leanHostModeEnabled,
+            focusPriorityModeEnabled = storeSnap.focusPriorityModeEnabled,
             autoOledOnServerStart = storeSnap.autoOledOnServerStart,
         )
     }.stateIn(

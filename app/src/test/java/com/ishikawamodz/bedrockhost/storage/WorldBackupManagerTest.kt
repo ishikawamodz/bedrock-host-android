@@ -292,4 +292,120 @@ class WorldBackupManagerTest {
         assertTrue(okRestore.isSuccess)
         assertEquals("Bedrock level\n", File(serverDir, "worlds/Bedrock level/levelname.txt").readText())
     }
+
+    @Test
+    fun `hotBackupMutex serializes concurrent hot backups and createHotWorldSnapshotToFile writes root-aligned zip with zero backups pollution`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv-hot-mutex")
+            createWorldTree(serverDir)
+            // Add a second world to confirm createHotWorldSnapshotToFile writes ONLY the target world
+            val otherWorld = File(serverDir, "worlds/OtherWorld").apply { mkdirs() }
+            File(otherWorld, "level.dat").writeBytes(byteArrayOf(9, 9, 9))
+
+            val commandLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val activeHoldCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val maxConcurrentHolds = java.util.concurrent.atomic.AtomicInteger(0)
+            val consoleBuffer = ConsoleRingBuffer()
+
+            val fakeAdapter = object : ServerEngineAdapter {
+                override val serverType = ServerType.BEDROCK_VANILLA
+                override val state = MutableStateFlow<ServerState>(ServerState.Running(200L, 1L))
+                override val logLines = MutableSharedFlow<ServerLogLine>()
+                override suspend fun start(request: ServerStartRequest) = Result.success(Unit)
+                override suspend fun stop(gracefulTimeoutMs: Long) = Result.success(Unit)
+                override suspend fun sendCommand(rawCommand: String): Result<Unit> {
+                    commandLog += rawCommand
+                    when (rawCommand) {
+                        "save hold" -> {
+                            val current = activeHoldCount.incrementAndGet()
+                            maxConcurrentHolds.accumulateAndGet(current, ::maxOf)
+                            kotlinx.coroutines.delay(40L)
+                        }
+                        "save query" -> {
+                            consoleBuffer.append("Data saved. Files are now ready to be copied.")
+                            consoleBuffer.append(
+                                "Bedrock level/db/000003.log:10, Bedrock level/db/CURRENT:16, Bedrock level/level.dat:4, OtherWorld/level.dat:3",
+                            )
+                        }
+                        "save resume" -> {
+                            activeHoldCount.decrementAndGet()
+                        }
+                    }
+                    return Result.success(Unit)
+                }
+
+                override suspend fun updateConfig(serverDirectoryPath: String, patch: ServerConfigPatch) =
+                    Result.success(Unit)
+                override fun isLiveLockedPath(relativePath: String) = false
+            }
+
+            val serverManager = ServerManager(
+                adapter = fakeAdapter,
+                consoleBuffer = consoleBuffer,
+                ioDispatcher = Dispatchers.IO,
+            )
+            val backupManager = WorldBackupManager(
+                posixOps = JvmPosixOps(),
+                hotSaveQueryTimeoutMs = 5_000L,
+                hotSavePollIntervalMs = 15L,
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            // 1. Zero-pollution live snapshot writes root-aligned entries and NEVER touches <serverDir>/backups/
+            val outputSnapshot = File(tempFolder.root, "live_export.mcworld")
+            val snapRes = backupManager.createHotWorldSnapshotToFile(
+                serverDir = serverDir,
+                serverManager = serverManager,
+                targetWorldFolderName = "Bedrock level",
+                outputZipFile = outputSnapshot,
+            )
+            assertTrue("Snapshot failed: ${snapRes.exceptionOrNull()}", snapRes.isSuccess)
+            assertTrue(snapRes.getOrThrow() >= 4)
+            assertFalse(
+                "createHotWorldSnapshotToFile must NOT create or pollute <serverDir>/backups/",
+                File(serverDir, "backups").exists(),
+            )
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4), readZipEntryBytes(outputSnapshot, "level.dat"))
+            assertArrayEquals("0123456789".toByteArray(), readZipEntryBytes(outputSnapshot, "db/000003.log"))
+            assertEquals(
+                "Bedrock level\n",
+                readZipEntryBytes(outputSnapshot, "levelname.txt")?.toString(StandardCharsets.UTF_8),
+            )
+            assertEquals(null, readZipEntryBytes(outputSnapshot, "worlds/Bedrock level/level.dat"))
+            assertEquals(null, readZipEntryBytes(outputSnapshot, "OtherWorld/level.dat"))
+
+            // 2. Concurrent hot backup + snapshot must strictly serialize via hotBackupMutex (never overlap hold/resume)
+            commandLog.clear()
+            maxConcurrentHolds.set(0)
+            val secondSnapshot = File(tempFolder.root, "live_export_2.mcworld")
+            val jobA = launch(Dispatchers.IO) {
+                backupManager.createHotBackup(serverDir, serverManager).getOrThrow()
+            }
+            val jobB = launch(Dispatchers.IO) {
+                backupManager.createHotWorldSnapshotToFile(
+                    serverDir = serverDir,
+                    serverManager = serverManager,
+                    targetWorldFolderName = "Bedrock level",
+                    outputZipFile = secondSnapshot,
+                ).getOrThrow()
+            }
+            jobA.join()
+            jobB.join()
+
+            assertEquals("save hold/resume must never overlap concurrently", 1, maxConcurrentHolds.get())
+            // Verify hold -> ... -> resume -> hold -> ... -> resume ordering
+            var depth = 0
+            for (cmd in commandLog) {
+                if (cmd == "save hold") {
+                    assertEquals("Nested save hold detected: $commandLog", 0, depth)
+                    depth += 1
+                } else if (cmd == "save resume") {
+                    assertEquals("Unmatched save resume detected: $commandLog", 1, depth)
+                    depth -= 1
+                }
+            }
+            assertEquals(0, depth)
+
+            serverManager.shutdown()
+        }
 }

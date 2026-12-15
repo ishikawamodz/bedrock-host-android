@@ -11,6 +11,7 @@ import com.ishikawamodz.bedrockhost.bds.ServerPropertiesDocument
 import com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
+import com.ishikawamodz.bedrockhost.core.model.ServerState
 import com.ishikawamodz.bedrockhost.data.ServerRepository
 import com.ishikawamodz.bedrockhost.data.ServerSettings
 import com.ishikawamodz.bedrockhost.service.ServerManager
@@ -95,6 +96,19 @@ class ConfigViewModel(
     private val messages = Channel<String>(Channel.BUFFERED)
     val messageEvents: Flow<String> = messages.receiveAsFlow()
     private var loadJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            var wasActive = serverManager.runtimeState.value.isRunningOrStarting
+            serverManager.runtimeState.collect { runtime ->
+                val isActive = runtime.isRunningOrStarting
+                if (wasActive && runtime.serverState is ServerState.Stopped) {
+                    refreshDynaCacheSize()
+                }
+                wasActive = isActive
+            }
+        }
+    }
 
     val uiState: StateFlow<ConfigUiState> = combine(
         serverRepository.snapshot,

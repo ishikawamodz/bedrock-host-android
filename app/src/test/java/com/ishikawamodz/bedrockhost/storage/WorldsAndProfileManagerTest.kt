@@ -199,6 +199,10 @@ class WorldsAndProfileManagerTest {
                 assertTrue(commands.contains("save hold"))
                 assertTrue(commands.contains("save query"))
                 assertTrue(commands.contains("save resume"))
+                assertFalse(
+                    "Live .mcworld export must NOT pollute <serverDir>/backups/",
+                    File(srvDir, "backups").exists(),
+                )
 
                 ZipFile.builder().setFile(mcworld).get().use { zf ->
                     val names = zf.entries.toList().map { it.name }

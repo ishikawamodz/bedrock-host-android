@@ -153,7 +153,7 @@ class ConsolePlayersViewModel(
                 runtime.serverState is ServerState.Starting ||
                 runtime.serverState is ServerState.Running)
         resolveConsoleThrottleMs(
-            leanHostModeEnabled = storeSnap.leanHostModeEnabled,
+            leanHostModeEnabled = storeSnap.leanHostModeEnabled || storeSnap.focusPriorityModeEnabled,
             isSelectedServerActive = selectedActive,
         )
     }.distinctUntilChanged()
@@ -219,7 +219,8 @@ class ConsolePlayersViewModel(
             commandError = local.commandError,
             scriptingLineCount = signals.scriptingLineCount,
             consoleMacros = storeSnap.consoleMacros,
-            isLeanThrottleActive = storeSnap.leanHostModeEnabled && sameServerActiveHosting,
+            isLeanThrottleActive = (storeSnap.leanHostModeEnabled || storeSnap.focusPriorityModeEnabled) &&
+                sameServerActiveHosting,
             onlinePlayers = online,
             allowlistEntries = if (samePlayersConfig) players.allowlistEntries else emptyList(),
             permissionEntries = if (samePlayersConfig) players.permissionEntries else emptyList(),

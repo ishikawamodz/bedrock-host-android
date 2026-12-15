@@ -224,6 +224,13 @@ class FilesViewModelTest {
             assertTrue(FilesViewModel.isEditableTextFile("server.log", 100L))
             assertTrue(FilesViewModel.isEditableTextFile("config.ini", 100L))
             assertTrue(FilesViewModel.isEditableTextFile("cargo.toml", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("players.wlist", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("index.html", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("page.htm", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("layout.xml", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("start.sh", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("start.bat", 100L))
+            assertTrue(FilesViewModel.isEditableTextFile("server.env", 100L))
             assertFalse(FilesViewModel.isEditableTextFile("huge.json", FilesViewModel.MAX_EDITABLE_TEXT_BYTES + 1L))
             assertFalse(FilesViewModel.isEditableTextFile("level.dat", 100L))
 

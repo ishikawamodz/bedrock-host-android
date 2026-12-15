@@ -605,6 +605,24 @@ private fun LiveMetadataStrip(
     }
 }
 
+fun filterMeaningfulMiniLogLines(
+    lines: List<ConsoleLine>,
+    maxLines: Int = 3,
+): List<ConsoleLine> {
+    if (lines.isEmpty() || maxLines <= 0) return emptyList()
+    val meaningful = lines.filter { line ->
+        val trimmed = line.text.trim()
+        trimmed.isNotEmpty() && !trimmed.all { ch ->
+            ch == '#' || ch == '=' || ch == '-' || ch == '*' || ch == '_' || ch == ' '
+        }
+    }
+    return if (meaningful.isNotEmpty()) {
+        meaningful.takeLast(maxLines)
+    } else {
+        lines.takeLast(maxLines)
+    }
+}
+
 @Composable
 private fun MiniLiveOutputWell(
     consoleSnapshotsFlow: Flow<List<ConsoleLine>>,
@@ -614,7 +632,7 @@ private fun MiniLiveOutputWell(
         initialValue = emptyList(),
         minActiveState = Lifecycle.State.RESUMED,
     )
-    val tailLines = remember(lines) { lines.takeLast(3) }
+    val tailLines = remember(lines) { filterMeaningfulMiniLogLines(lines, maxLines = 3) }
 
     Surface(
         color = BedrockColors.TerminalWell,

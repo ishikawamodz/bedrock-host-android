@@ -136,6 +136,7 @@ data class HostShellUiState(
     val runningServerId: String? = null,
     val sustainedPerformancePreferred: Boolean = false,
     val leanHostModeEnabled: Boolean = false,
+    val focusPriorityModeEnabled: Boolean = false,
     val serverDiskUsageById: Map<String, Long> = emptyMap(),
     val isProfileTransferBusy: Boolean = false,
 )
@@ -187,6 +188,7 @@ class HostViewModel(
             runningServerId = runningId,
             sustainedPerformancePreferred = snap.sustainedPerformancePreferred,
             leanHostModeEnabled = snap.leanHostModeEnabled,
+            focusPriorityModeEnabled = snap.focusPriorityModeEnabled,
             serverDiskUsageById = flags.serverDiskUsageById,
             isProfileTransferBusy = flags.isProfileTransferBusy,
         )
@@ -662,6 +664,7 @@ fun HostRootScreen(
             serverRepository = appContainer.serverRepository,
             rootfsDir = appContainer.prootRuntimeEngine.rootfsDir,
             runtimeProvisioner = appContainer.runtimeProvisioner,
+            hostPriorityController = appContainer.hostPriorityController,
         ),
     )
     val onboardingViewModel: OnboardingViewModel = viewModel(
@@ -761,7 +764,7 @@ fun HostRootScreen(
                 sustainedPerformancePreferred = hostState.sustainedPerformancePreferred,
                 onToggleSustainedPerformance = hostViewModel::setSustainedPerformancePreferred,
                 onExit = { hostViewModel.setOledMode(false) },
-                leanHostModeEnabled = hostState.leanHostModeEnabled,
+                leanHostModeEnabled = hostState.leanHostModeEnabled || hostState.focusPriorityModeEnabled,
             )
         },
         tabContent = { innerPadding ->

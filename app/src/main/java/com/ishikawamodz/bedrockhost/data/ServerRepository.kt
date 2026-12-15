@@ -114,6 +114,8 @@ data class ServerSettings(
     val autoStartPlayitOnBoot: Boolean = false,
     val publicAddressOverride: String = "",
     val lastKnownLanIpv4: String? = null,
+    val scheduledHotBackupIntervalHours: Int = 0,
+    val autoStopIdleMinutes: Int = 0,
 )
 
 @Serializable
@@ -131,6 +133,11 @@ data class HostStoreSnapshot(
     val leanHostModeEnabled: Boolean = false,
     val autoOledOnServerStart: Boolean = false,
     val consoleMacros: List<ConsoleMacro> = DEFAULT_CONSOLE_MACROS,
+    val focusPriorityModeEnabled: Boolean = false,
+    val focusAutoDndEnabled: Boolean = false,
+    val rootPriorityBoostEnabled: Boolean = false,
+    val rootPinBigCoresEnabled: Boolean = true,
+    val rootTrimBackgroundAppsEnabled: Boolean = false,
 ) {
     val selectedServer: ServerInstance?
         get() = servers.firstOrNull { it.id == selectedServerId } ?: servers.firstOrNull()
@@ -443,6 +450,26 @@ class ServerRepository(
 
     suspend fun setAutoOledOnServerStart(enabled: Boolean) {
         store.update { it.copy(autoOledOnServerStart = enabled) }
+    }
+
+    suspend fun setFocusPriorityModeEnabled(enabled: Boolean) {
+        store.update { it.copy(focusPriorityModeEnabled = enabled) }
+    }
+
+    suspend fun setFocusAutoDndEnabled(enabled: Boolean) {
+        store.update { it.copy(focusAutoDndEnabled = enabled) }
+    }
+
+    suspend fun setRootPriorityBoostEnabled(enabled: Boolean) {
+        store.update { it.copy(rootPriorityBoostEnabled = enabled) }
+    }
+
+    suspend fun setRootPinBigCoresEnabled(enabled: Boolean) {
+        store.update { it.copy(rootPinBigCoresEnabled = enabled) }
+    }
+
+    suspend fun setRootTrimBackgroundAppsEnabled(enabled: Boolean) {
+        store.update { it.copy(rootTrimBackgroundAppsEnabled = enabled) }
     }
 
     suspend fun saveConsoleMacros(macros: List<ConsoleMacro>): Result<List<ConsoleMacro>> {
