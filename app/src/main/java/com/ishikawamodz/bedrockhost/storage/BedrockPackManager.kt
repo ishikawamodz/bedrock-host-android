@@ -45,6 +45,8 @@ data class InstalledBedrockPack(
     val isStockPack: Boolean,
     val isEnabledInTargetWorld: Boolean,
     val moduleTypes: List<String> = emptyList(),
+    val isWorldScopedPack: Boolean = false,
+    val owningWorldFolder: String? = null,
 ) {
     val versionLabel: String
         get() = version.joinToString(".")
@@ -59,7 +61,8 @@ data class PackInventory(
 
 /**
  * Scans, parses, enables/disables, and deletes Minecraft Bedrock behavior & resource packs
- * (standard + development directories) with JSONC/BOM resilience and BOM-free atomic world JSON writes.
+ * (standard + development + world-embedded directories) with JSONC/BOM resilience and
+ * BOM-free atomic world JSON writes.
  */
 class BedrockPackManager(
     private val pathGuard: ServerPathGuard,
@@ -77,6 +80,11 @@ class BedrockPackManager(
             Triple("resource_packs", BedrockPackCategory.RESOURCE, false),
             Triple("development_behavior_packs", BedrockPackCategory.BEHAVIOR, true),
             Triple("development_resource_packs", BedrockPackCategory.RESOURCE, true),
+        )
+
+        private val WORLD_PACK_SCAN_DIRS = listOf(
+            "behavior_packs" to BedrockPackCategory.BEHAVIOR,
+            "resource_packs" to BedrockPackCategory.RESOURCE,
         )
 
         private val STOCK_PACK_PREFIXES = listOf(
@@ -224,44 +232,75 @@ class BedrockPackManager(
         try {
             val serverDoc = pathGuard.resolveDocumentId(serverId, requireExists = false)
             val serverDir = serverDoc.file
-            val activeWorldName = readActiveWorldName(serverDir)
+            val rawActiveWorldName = readActiveWorldName(serverDir)
+            val activeWorldName = runCatching { pathGuard.sanitizeDisplayName(rawActiveWorldName) }
+                .getOrDefault(DEFAULT_WORLD_NAME)
             val availableWorlds = listWorldFolders(serverDir)
 
-            val resolvedTargetWorld = when {
+            val rawTargetWorld = when {
                 !targetWorldFolder.isNullOrBlank() && targetWorldFolder in availableWorlds -> targetWorldFolder
                 activeWorldName in availableWorlds -> activeWorldName
                 availableWorlds.isNotEmpty() -> availableWorlds.first()
                 else -> activeWorldName
             }
+            val resolvedTargetWorld = runCatching { pathGuard.sanitizeDisplayName(rawTargetWorld) }
+                .getOrDefault(DEFAULT_WORLD_NAME)
 
-            val worldDir = File(File(serverDir, "worlds"), resolvedTargetWorld)
-            val enabledBehaviorIds = readWorldPackReferences(File(worldDir, WORLD_BEHAVIOR_PACKS_FILE))
-                .map { it.packId.lowercase() }
-                .toSet()
-            val enabledResourceIds = readWorldPackReferences(File(worldDir, WORLD_RESOURCE_PACKS_FILE))
-                .map { it.packId.lowercase() }
-                .toSet()
+            val worldsDir = File(serverDir, "worlds")
+            val worldDir = File(worldsDir, resolvedTargetWorld)
+            val safeWorldDir = !Files.isSymbolicLink(worldsDir.toPath()) &&
+                !Files.isSymbolicLink(worldDir.toPath()) &&
+                runCatching {
+                    worldDir.canonicalFile.toPath().startsWith(serverDir.canonicalFile.toPath())
+                }.getOrDefault(false)
+
+            val enabledBehaviorIds = if (safeWorldDir) {
+                readWorldPackReferences(File(worldDir, WORLD_BEHAVIOR_PACKS_FILE))
+                    .map { it.packId.lowercase() }
+                    .toSet()
+            } else {
+                emptySet()
+            }
+            val enabledResourceIds = if (safeWorldDir) {
+                readWorldPackReferences(File(worldDir, WORLD_RESOURCE_PACKS_FILE))
+                    .map { it.packId.lowercase() }
+                    .toSet()
+            } else {
+                emptySet()
+            }
 
             val packs = mutableListOf<InstalledBedrockPack>()
-            for ((dirRel, category, isDev) in PACK_SCAN_DIRS) {
-                val container = File(serverDir, dirRel)
-                if (!Files.isDirectory(container.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
-                if (Files.isSymbolicLink(container.toPath())) continue
+            val seenKeys = hashSetOf<Triple<BedrockPackCategory, String, String>>()
 
+            fun scanContainer(
+                container: File,
+                containerRel: String,
+                category: BedrockPackCategory,
+                isDevelopmentPack: Boolean,
+                isWorldScopedPack: Boolean,
+                owningWorldFolder: String?,
+            ) {
+                if (Files.isSymbolicLink(container.toPath()) ||
+                    !Files.isDirectory(container.toPath(), LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    return
+                }
                 val subdirs = container.listFiles()
                     ?.filter { child ->
                         !Files.isSymbolicLink(child.toPath()) &&
                             Files.isDirectory(child.toPath(), LinkOption.NOFOLLOW_LINKS)
                     }
                     ?.sortedBy { it.name.lowercase() }
-                    ?: continue
+                    ?: return
 
                 for (packDir in subdirs) {
                     val parsed = parsePackDirectory(
                         packDir = packDir,
-                        containerRel = dirRel,
+                        containerRel = containerRel,
                         category = category,
-                        isDevelopmentPack = isDev,
+                        isDevelopmentPack = isDevelopmentPack,
+                        isWorldScopedPack = isWorldScopedPack,
+                        owningWorldFolder = owningWorldFolder,
                         enabledIds = if (category == BedrockPackCategory.BEHAVIOR) {
                             enabledBehaviorIds
                         } else {
@@ -269,8 +308,37 @@ class BedrockPackManager(
                         },
                     )
                     if (parsed != null) {
-                        packs += parsed
+                        val dedupKey = Triple(parsed.category, parsed.uuid.lowercase(), parsed.relativePath)
+                        if (seenKeys.add(dedupKey)) {
+                            packs += parsed
+                        }
                     }
+                }
+            }
+
+            // 1. Server-root & development pack directories
+            for ((dirRel, category, isDev) in PACK_SCAN_DIRS) {
+                scanContainer(
+                    container = File(serverDir, dirRel),
+                    containerRel = dirRel,
+                    category = category,
+                    isDevelopmentPack = isDev,
+                    isWorldScopedPack = false,
+                    owningWorldFolder = null,
+                )
+            }
+
+            // 2. World-embedded pack directories (<serverDir>/worlds/<targetWorld>/{behavior,resource}_packs/)
+            if (safeWorldDir && Files.isDirectory(worldDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                for ((subDirName, category) in WORLD_PACK_SCAN_DIRS) {
+                    scanContainer(
+                        container = File(worldDir, subDirName),
+                        containerRel = "worlds/$resolvedTargetWorld/$subDirName",
+                        category = category,
+                        isDevelopmentPack = false,
+                        isWorldScopedPack = true,
+                        owningWorldFolder = resolvedTargetWorld,
+                    )
                 }
             }
 
@@ -364,14 +432,19 @@ class BedrockPackManager(
             val resolved = pathGuard.resolveDocumentId(docId, requireExists = true)
             pathGuard.deleteSafely(resolved)
 
-            // Strip deleted pack_id from world_*_packs.json across all worlds (including active world).
             val serverDir = pathGuard.resolveDocumentId(serverId, requireExists = false).file
             val jsonFileName = when (pack.category) {
                 BedrockPackCategory.BEHAVIOR -> WORLD_BEHAVIOR_PACKS_FILE
                 BedrockPackCategory.RESOURCE -> WORLD_RESOURCE_PACKS_FILE
             }
-            val worlds = listWorldFolders(serverDir)
-            for (worldName in worlds) {
+            // World-scoped packs only strip pack_id from their owning world; root/dev packs strip all worlds.
+            val targetWorlds = if (pack.isWorldScopedPack && pack.owningWorldFolder != null) {
+                val safeOwner = pathGuard.sanitizeDisplayName(pack.owningWorldFolder)
+                listOf(safeOwner)
+            } else {
+                listWorldFolders(serverDir)
+            }
+            for (worldName in targetWorlds) {
                 val worldJsonRel = "worlds/$worldName/$jsonFileName"
                 val jsonDoc = runCatching {
                     pathGuard.resolveDocumentId(
@@ -398,6 +471,8 @@ class BedrockPackManager(
         containerRel: String,
         category: BedrockPackCategory,
         isDevelopmentPack: Boolean,
+        isWorldScopedPack: Boolean,
+        owningWorldFolder: String?,
         enabledIds: Set<String>,
     ): InstalledBedrockPack? {
         val manifestFile = File(packDir, "manifest.json")
@@ -447,6 +522,8 @@ class BedrockPackManager(
             isStockPack = isStockPackFolderName(packDir.name),
             isEnabledInTargetWorld = headerUuid.lowercase() in enabledIds,
             moduleTypes = moduleTypes,
+            isWorldScopedPack = isWorldScopedPack,
+            owningWorldFolder = owningWorldFolder,
         )
     }
 

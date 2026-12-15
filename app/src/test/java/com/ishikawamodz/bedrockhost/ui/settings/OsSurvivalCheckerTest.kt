@@ -94,5 +94,16 @@ class OsSurvivalCheckerTest {
         assertEquals(2, api29Passed.passedVerifiableChecksCount)
         assertEquals(PpkCheckStatus.NOT_NEEDED, api29Passed.ppkStatus)
         assertTrue(api29Passed.isPpkPassed)
+        assertFalse(api29Passed.dndAccessGranted)
+
+        val withDndGranted = OsSurvivalChecker.evaluate(
+            batteryUnrestricted = true,
+            notificationsEnabled = true,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            monitorSettingValueResult = Result.success("false"),
+            shizukuInstalled = false,
+            dndAccessGranted = true,
+        )
+        assertTrue(withDndGranted.dndAccessGranted)
     }
 }

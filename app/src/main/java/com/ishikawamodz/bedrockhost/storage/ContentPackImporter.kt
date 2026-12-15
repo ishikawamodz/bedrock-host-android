@@ -8,6 +8,7 @@ import com.ishikawamodz.bedrockhost.runtime.PosixOps
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -94,8 +95,10 @@ class ContentPackImporter(
         private val DISALLOWED_FOLDER_CHARS_REGEX = Regex("[^A-Za-z0-9._ -]")
         private val SAFE_FOLDER_NAME_REGEX = Regex("^[A-Za-z0-9._ -]{1,48}$")
 
+        @OptIn(ExperimentalSerializationApi::class)
         private val MANIFEST_JSON = Json {
             ignoreUnknownKeys = true
+            allowTrailingComma = true
             isLenient = true
         }
 
@@ -342,8 +345,9 @@ class ContentPackImporter(
             throw IllegalArgumentException("Missing manifest.json in pack")
         }
         val rawText = manifestFile.readText(StandardCharsets.UTF_8)
+        val cleanedText = BedrockPackManager.stripJsonCommentsAndBom(rawText)
         val manifest = try {
-            MANIFEST_JSON.decodeFromString<BedrockPackManifest>(rawText)
+            MANIFEST_JSON.decodeFromString<BedrockPackManifest>(cleanedText)
         } catch (t: Throwable) {
             throw IllegalArgumentException("Malformed manifest.json: ${t.message}", t)
         }
@@ -364,10 +368,39 @@ class ContentPackImporter(
             )
         }
 
-        val headerName = manifest.header?.name
-            ?.replace(MINECRAFT_FORMAT_CODE_REGEX, "")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        val rawHeaderName = manifest.header?.name?.trim().orEmpty()
+        val needsLangLookup = rawHeaderName.isEmpty() ||
+            rawHeaderName.equals("pack.name", ignoreCase = true) ||
+            rawHeaderName.startsWith("pack.", ignoreCase = true) ||
+            rawHeaderName.startsWith("%")
+        val resolvedLangName = if (needsLangLookup) {
+            val textsDir = File(packRoot, "texts")
+            val langFile = File(textsDir, "en_US.lang")
+            if (!Files.isSymbolicLink(textsDir.toPath()) &&
+                Files.isRegularFile(langFile.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isSymbolicLink(langFile.toPath())
+            ) {
+                val langMap = runCatching {
+                    BedrockPackManager.parseLangFile(langFile.readText(StandardCharsets.UTF_8))
+                }.getOrDefault(emptyMap())
+                val lookupKey = rawHeaderName.removePrefix("%").ifEmpty { "pack.name" }
+                val localized = langMap[lookupKey] ?: langMap["pack.name"]
+                localized?.let { BedrockPackManager.stripFormatCodes(it) }?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val headerName = when {
+            resolvedLangName != null -> resolvedLangName
+            !needsLangLookup -> rawHeaderName
+                .replace(MINECRAFT_FORMAT_CODE_REGEX, "")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+            else -> null
+        }
         val displayName = headerName ?: fallbackName.ifBlank { "Imported Pack" }
         val preferredFolder = sanitizeFolderName(headerName ?: fallbackName, fallback = "pack")
 

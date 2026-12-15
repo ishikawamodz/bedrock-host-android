@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.ui.settings
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -21,6 +22,7 @@ data class OsSurvivalStatus(
     val notificationsEnabled: Boolean = true,
     val ppkStatus: PpkCheckStatus = PpkCheckStatus.CHECK_MANUALLY,
     val shizukuInstalled: Boolean = false,
+    val dndAccessGranted: Boolean = false,
 ) {
     val isPpkPassed: Boolean
         get() = ppkStatus == PpkCheckStatus.NOT_NEEDED || ppkStatus == PpkCheckStatus.DISABLED_SAFE
@@ -67,12 +69,14 @@ object OsSurvivalChecker {
         sdkInt: Int,
         monitorSettingValueResult: Result<String?>,
         shizukuInstalled: Boolean,
+        dndAccessGranted: Boolean = false,
     ): OsSurvivalStatus {
         return OsSurvivalStatus(
             batteryUnrestricted = batteryUnrestricted,
             notificationsEnabled = notificationsEnabled,
             ppkStatus = evaluatePpkStatus(sdkInt, monitorSettingValueResult),
             shizukuInstalled = shizukuInstalled,
+            dndAccessGranted = dndAccessGranted,
         )
     }
 
@@ -92,12 +96,18 @@ object OsSurvivalChecker {
 
         val shizukuInstalled = isPackageInstalled(context.packageManager, SHIZUKU_PACKAGE)
 
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val dndAccessGranted = runCatching {
+            nm?.isNotificationPolicyAccessGranted == true
+        }.getOrDefault(false)
+
         return evaluate(
             batteryUnrestricted = ignoringBattery,
             notificationsEnabled = notificationsEnabled,
             sdkInt = Build.VERSION.SDK_INT,
             monitorSettingValueResult = ppkSettingResult,
             shizukuInstalled = shizukuInstalled,
+            dndAccessGranted = dndAccessGranted,
         )
     }
 

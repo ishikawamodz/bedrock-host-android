@@ -303,4 +303,62 @@ class ConfigAndPresetGateTest {
         collectJob.cancel()
         manager.shutdown()
     }
+
+    @Test
+    fun `dynaCacheSizeBytes refreshes automatically when server transitions from active to Stopped`() = runTest {
+        val serversRoot = tempFolder.newFolder("servers-cache-refresh")
+        val cacheDir = tempFolder.newFolder("box64_cache_refresh")
+        val repo = ServerRepository(
+            store = InMemoryHostStateStore(),
+            serversRootDir = serversRoot,
+            nowEpochMs = { 1_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val server = repo.ensureDefaultServerIfEmpty().selectedServer!!
+        val adapterState = MutableStateFlow<ServerState>(ServerState.Stopped)
+        val adapter = object : ServerEngineAdapter {
+            override val serverType = ServerType.BEDROCK_VANILLA
+            override val state = adapterState
+            override val logLines = MutableSharedFlow<ServerLogLine>()
+            override suspend fun start(request: ServerStartRequest): Result<Unit> {
+                adapterState.value = ServerState.Running(pid = 77L, startedAtEpochMs = 1_000L)
+                return Result.success(Unit)
+            }
+            override suspend fun stop(gracefulTimeoutMs: Long): Result<Unit> {
+                // Simulate Box64 flushing DynaCache blocks on clean exit
+                File(cacheDir, "flushed_block.bin").writeBytes(ByteArray(256))
+                adapterState.value = ServerState.Stopped
+                return Result.success(Unit)
+            }
+            override suspend fun sendCommand(rawCommand: String) = Result.success(Unit)
+            override suspend fun updateConfig(serverDirectoryPath: String, patch: ServerConfigPatch) =
+                Result.success(Unit)
+            override fun isLiveLockedPath(relativePath: String) = false
+        }
+        val manager = ServerManager(
+            adapter = adapter,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val vm = ConfigViewModel(
+            serverRepository = repo,
+            serverManager = manager,
+            box64CacheDir = cacheDir,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+        vm.loadForSelectedServer()
+        advanceUntilIdle()
+        assertEquals(0L, vm.uiState.value.dynaCacheSizeBytes)
+
+        manager.startServer(server, repo.serverDirectory(server.id).absolutePath).getOrThrow()
+        advanceUntilIdle()
+        manager.stopServer().getOrThrow()
+        advanceUntilIdle()
+
+        assertEquals(256L, vm.uiState.value.dynaCacheSizeBytes)
+
+        collectJob.cancel()
+        manager.shutdown()
+    }
 }

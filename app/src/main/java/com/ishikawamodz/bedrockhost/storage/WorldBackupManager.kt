@@ -13,6 +13,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,6 +68,8 @@ class WorldBackupManager(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val limits: ArchiveLimits = ArchiveLimits(),
 ) {
+    private val hotBackupMutex = Mutex()
+
     init {
         require(maxBackups > 0) { "maxBackups must be positive" }
         require(hotSaveQueryTimeoutMs > 0L) { "hotSaveQueryTimeoutMs must be positive" }
@@ -216,133 +220,308 @@ class WorldBackupManager(
     suspend fun createHotBackup(
         serverDir: File,
         serverManager: ServerManager,
-    ): Result<BackupResult> = withContext(ioDispatcher) {
-        val worldsDir = try {
-            requireSafeWorldsDir(serverDir)
-        } catch (t: Throwable) {
-            return@withContext Result.failure(t)
-        }
+    ): Result<BackupResult> = hotBackupMutex.withLock {
+        withContext(ioDispatcher) {
+            val worldsDir = try {
+                requireSafeWorldsDir(serverDir)
+            } catch (t: Throwable) {
+                return@withContext Result.failure(t)
+            }
 
-        val startSeq = serverManager.consoleBuffer.snapshot().lastOrNull()?.sequenceId ?: 0L
-        val holdResult = serverManager.sendCommand("save hold")
-        if (holdResult.isFailure) {
-            return@withContext Result.failure(
-                holdResult.exceptionOrNull() ?: IOException("Failed to send 'save hold' to server"),
-            )
-        }
-
-        var tempZip: File? = null
-        try {
-            val manifest = try {
-                awaitSaveQueryManifest(serverManager, startSeq)
-            } catch (e: TimeoutCancellationException) {
-                throw IOException(
-                    "Timed out waiting for BDS 'save query' readiness after ${hotSaveQueryTimeoutMs}ms",
-                    e,
+            val startSeq = serverManager.consoleBuffer.snapshot().lastOrNull()?.sequenceId ?: 0L
+            val holdResult = serverManager.sendCommand("save hold")
+            if (holdResult.isFailure) {
+                return@withContext Result.failure(
+                    holdResult.exceptionOrNull() ?: IOException("Failed to send 'save hold' to server"),
                 )
             }
 
-            val backupsDir = ensureSafeBackupsDir(serverDir)
-            val targetZip = allocateBackupFile(backupsDir)
-            val partFile = File(backupsDir, "${targetZip.name}.${UUID.randomUUID()}.zip.part")
-            tempZip = partFile
-            val canonicalWorlds = worldsDir.canonicalFile
-            val canonicalWorldsPath = canonicalWorlds.toPath()
+            var tempZip: File? = null
+            try {
+                val manifest = try {
+                    awaitSaveQueryManifest(serverManager, startSeq)
+                } catch (e: TimeoutCancellationException) {
+                    throw IOException(
+                        "Timed out waiting for BDS 'save query' readiness after ${hotSaveQueryTimeoutMs}ms",
+                        e,
+                    )
+                }
 
-            var filesBackedUp = 0
-            val includedZipPaths = HashSet<String>()
+                val backupsDir = ensureSafeBackupsDir(serverDir)
+                val targetZip = allocateBackupFile(backupsDir)
+                val partFile = File(backupsDir, "${targetZip.name}.${UUID.randomUUID()}.zip.part")
+                tempZip = partFile
+                val canonicalWorlds = worldsDir.canonicalFile
+                val canonicalWorldsPath = canonicalWorlds.toPath()
 
-            FileOutputStream(partFile).use { fos ->
-                ZipArchiveOutputStream(fos).use { zos ->
-                    // 1. Copy every BDS manifest entry truncated to its exact reported byteLength.
-                    for (spec in manifest) {
-                        val normalizedRel = spec.relativePath
-                            .trimStart('/')
-                            .removePrefix("$WORLDS_DIR/")
-                        val sourceFile = try {
-                            ArchiveExtractor.safeResolve(
-                                destDir = canonicalWorlds,
-                                entryName = normalizedRel,
-                                allowDotPrefix = false,
-                            )
-                        } catch (_: ArchiveSecurityException) {
-                            continue
-                        }
-                        val sourcePath = sourceFile.toPath()
-                        if (Files.isSymbolicLink(sourcePath) ||
-                            !Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
-                        ) {
-                            continue
-                        }
-                        val canonicalSrc = sourceFile.canonicalFile.toPath()
-                        if (!canonicalSrc.startsWith(canonicalWorldsPath)) continue
+                var filesBackedUp = 0
+                val includedZipPaths = HashSet<String>()
 
-                        val rel = canonicalWorldsPath.relativize(canonicalSrc).toString()
-                            .replace('\\', '/')
-                        val zipPath = "$WORLDS_DIR/$rel"
-                        if (!includedZipPaths.add(zipPath)) continue
+                FileOutputStream(partFile).use { fos ->
+                    ZipArchiveOutputStream(fos).use { zos ->
+                        // 1. Copy every BDS manifest entry truncated to its exact reported byteLength.
+                        for (spec in manifest) {
+                            val normalizedRel = spec.relativePath
+                                .trimStart('/')
+                                .removePrefix("$WORLDS_DIR/")
+                            val sourceFile = try {
+                                ArchiveExtractor.safeResolve(
+                                    destDir = canonicalWorlds,
+                                    entryName = normalizedRel,
+                                    allowDotPrefix = false,
+                                )
+                            } catch (_: ArchiveSecurityException) {
+                                continue
+                            }
+                            val sourcePath = sourceFile.toPath()
+                            if (Files.isSymbolicLink(sourcePath) ||
+                                !Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
+                            ) {
+                                continue
+                            }
+                            val canonicalSrc = sourceFile.canonicalFile.toPath()
+                            if (!canonicalSrc.startsWith(canonicalWorldsPath)) continue
 
-                        val bytesToCopy = minOf(sourceFile.length().coerceAtLeast(0L), spec.byteLength)
-                        val zipEntry = ZipArchiveEntry(zipPath).apply {
-                            size = bytesToCopy
-                        }
-                        zos.putArchiveEntry(zipEntry)
-                        copyExactBytes(sourceFile, zos, bytesToCopy)
-                        zos.closeArchiveEntry()
-                        filesBackedUp += 1
-                    }
-
-                    // 2. Include non-db world metadata (levelname.txt, world_*_packs.json, etc.) if not listed.
-                    worldsDir.walkTopDown()
-                        .onEnter { dir -> !Files.isSymbolicLink(dir.toPath()) }
-                        .forEach { entryFile ->
-                            if (entryFile == worldsDir) return@forEach
-                            val entryPath = entryFile.toPath()
-                            if (Files.isSymbolicLink(entryPath)) return@forEach
-                            if (!Files.isRegularFile(entryPath, LinkOption.NOFOLLOW_LINKS)) return@forEach
-                            val canonicalEntry = entryFile.canonicalFile.toPath()
-                            if (!canonicalEntry.startsWith(canonicalWorldsPath)) return@forEach
-
-                            val rel = canonicalWorldsPath.relativize(canonicalEntry).toString()
+                            val rel = canonicalWorldsPath.relativize(canonicalSrc).toString()
                                 .replace('\\', '/')
-                            if (WORLD_DB_REL_REGEX.matches(rel)) return@forEach
-
                             val zipPath = "$WORLDS_DIR/$rel"
-                            if (!includedZipPaths.add(zipPath)) return@forEach
+                            if (!includedZipPaths.add(zipPath)) continue
 
+                            val bytesToCopy = minOf(sourceFile.length().coerceAtLeast(0L), spec.byteLength)
                             val zipEntry = ZipArchiveEntry(zipPath).apply {
-                                size = entryFile.length()
+                                size = bytesToCopy
                             }
                             zos.putArchiveEntry(zipEntry)
-                            FileInputStream(entryFile).use { input -> input.copyTo(zos) }
+                            copyExactBytes(sourceFile, zos, bytesToCopy)
                             zos.closeArchiveEntry()
                             filesBackedUp += 1
                         }
 
-                    zos.finish()
-                    zos.flush()
-                    fos.fd.sync()
+                        // 2. Include non-db world metadata (levelname.txt, world_*_packs.json, etc.) if not listed.
+                        worldsDir.walkTopDown()
+                            .onEnter { dir -> !Files.isSymbolicLink(dir.toPath()) }
+                            .forEach { entryFile ->
+                                if (entryFile == worldsDir) return@forEach
+                                val entryPath = entryFile.toPath()
+                                if (Files.isSymbolicLink(entryPath)) return@forEach
+                                if (!Files.isRegularFile(entryPath, LinkOption.NOFOLLOW_LINKS)) return@forEach
+                                val canonicalEntry = entryFile.canonicalFile.toPath()
+                                if (!canonicalEntry.startsWith(canonicalWorldsPath)) return@forEach
+
+                                val rel = canonicalWorldsPath.relativize(canonicalEntry).toString()
+                                    .replace('\\', '/')
+                                if (WORLD_DB_REL_REGEX.matches(rel)) return@forEach
+
+                                val zipPath = "$WORLDS_DIR/$rel"
+                                if (!includedZipPaths.add(zipPath)) return@forEach
+
+                                val zipEntry = ZipArchiveEntry(zipPath).apply {
+                                    size = entryFile.length()
+                                }
+                                zos.putArchiveEntry(zipEntry)
+                                FileInputStream(entryFile).use { input -> input.copyTo(zos) }
+                                zos.closeArchiveEntry()
+                                filesBackedUp += 1
+                            }
+
+                        zos.finish()
+                        zos.flush()
+                        fos.fd.sync()
+                    }
+                }
+
+                moveAtomically(partFile, targetZip)
+                targetZip.setLastModified(nowEpochMs())
+                val pruned = pruneOldBackups(backupsDir)
+                Result.success(
+                    BackupResult(
+                        entry = toBackupEntry(targetZip),
+                        isHotBackup = true,
+                        filesBackedUp = filesBackedUp,
+                        prunedCount = pruned,
+                    ),
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                Result.failure(t)
+            } finally {
+                tempZip?.delete()
+                withContext(NonCancellable) {
+                    runCatching { serverManager.sendCommand("save resume") }
                 }
             }
+        }
+    }
 
-            moveAtomically(partFile, targetZip)
-            targetZip.setLastModified(nowEpochMs())
-            val pruned = pruneOldBackups(backupsDir)
-            Result.success(
-                BackupResult(
-                    entry = toBackupEntry(targetZip),
-                    isHotBackup = true,
-                    filesBackedUp = filesBackedUp,
-                    prunedCount = pruned,
-                ),
-            )
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            Result.failure(t)
-        } finally {
-            tempZip?.delete()
-            withContext(NonCancellable) {
-                runCatching { serverManager.sendCommand("save resume") }
+    /**
+     * Captures a live, zero-pollution root-aligned `.mcworld` snapshot of [targetWorldFolderName]
+     * directly into [outputZipFile] using BDS `save hold` -> `save query` -> bounded copy ->
+     * guaranteed `NonCancellable` `save resume`, without writing into `<serverDir>/backups/`
+     * or pruning user backups. Serialized via [hotBackupMutex].
+     */
+    suspend fun createHotWorldSnapshotToFile(
+        serverDir: File,
+        serverManager: ServerManager,
+        targetWorldFolderName: String,
+        outputZipFile: File,
+    ): Result<Int> = hotBackupMutex.withLock {
+        withContext(ioDispatcher) {
+            val worldsDir = try {
+                requireSafeWorldsDir(serverDir)
+            } catch (t: Throwable) {
+                return@withContext Result.failure(t)
+            }
+
+            if (targetWorldFolderName.isBlank() ||
+                targetWorldFolderName.contains('/') ||
+                targetWorldFolderName.contains('\\') ||
+                targetWorldFolderName.contains('\u0000') ||
+                targetWorldFolderName == "." ||
+                targetWorldFolderName == ".."
+            ) {
+                return@withContext Result.failure(
+                    ArchiveSecurityException("Invalid world folder name: $targetWorldFolderName"),
+                )
+            }
+
+            val canonicalWorlds = worldsDir.canonicalFile
+            val canonicalWorldsPath = canonicalWorlds.toPath()
+            val targetWorldDir = File(canonicalWorlds, targetWorldFolderName)
+            if (Files.isSymbolicLink(targetWorldDir.toPath()) ||
+                !Files.isDirectory(targetWorldDir.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("World folder not found: $targetWorldFolderName"),
+                )
+            }
+            val canonicalTargetWorld = targetWorldDir.canonicalFile
+            val canonicalTargetWorldPath = canonicalTargetWorld.toPath()
+            if (!canonicalTargetWorldPath.startsWith(canonicalWorldsPath) ||
+                canonicalTargetWorldPath == canonicalWorldsPath
+            ) {
+                return@withContext Result.failure(
+                    ArchiveSecurityException("World folder escapes worlds directory: $targetWorldFolderName"),
+                )
+            }
+
+            val startSeq = serverManager.consoleBuffer.snapshot().lastOrNull()?.sequenceId ?: 0L
+            val holdResult = serverManager.sendCommand("save hold")
+            if (holdResult.isFailure) {
+                return@withContext Result.failure(
+                    holdResult.exceptionOrNull() ?: IOException("Failed to send 'save hold' to server"),
+                )
+            }
+
+            var tempZip: File? = null
+            try {
+                val manifest = try {
+                    awaitSaveQueryManifest(serverManager, startSeq)
+                } catch (e: TimeoutCancellationException) {
+                    throw IOException(
+                        "Timed out waiting for BDS 'save query' readiness after ${hotSaveQueryTimeoutMs}ms",
+                        e,
+                    )
+                }
+
+                val outParent = outputZipFile.parentFile ?: serverDir
+                outParent.mkdirs()
+                val partFile = File(outParent, "${outputZipFile.name}.${UUID.randomUUID()}.part")
+                tempZip = partFile
+
+                var filesWritten = 0
+                val includedZipPaths = HashSet<String>()
+                val targetPrefix = "$targetWorldFolderName/"
+
+                FileOutputStream(partFile).use { fos ->
+                    ZipArchiveOutputStream(fos).use { zos ->
+                        // 1. Copy ONLY targetWorldFolderName's manifest files directly at ZIP root.
+                        for (spec in manifest) {
+                            val normalizedRel = spec.relativePath
+                                .trimStart('/')
+                                .removePrefix("$WORLDS_DIR/")
+                            if (!normalizedRel.startsWith(targetPrefix)) continue
+                            val relInsideWorldCandidate = normalizedRel.removePrefix(targetPrefix)
+                            if (relInsideWorldCandidate.isEmpty()) continue
+
+                            val sourceFile = try {
+                                ArchiveExtractor.safeResolve(
+                                    destDir = canonicalTargetWorld,
+                                    entryName = relInsideWorldCandidate,
+                                    allowDotPrefix = false,
+                                )
+                            } catch (_: ArchiveSecurityException) {
+                                continue
+                            }
+                            val sourcePath = sourceFile.toPath()
+                            if (Files.isSymbolicLink(sourcePath) ||
+                                !Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
+                            ) {
+                                continue
+                            }
+                            val canonicalSrc = sourceFile.canonicalFile.toPath()
+                            if (!canonicalSrc.startsWith(canonicalTargetWorldPath)) continue
+
+                            val zipPath = canonicalTargetWorldPath.relativize(canonicalSrc)
+                                .toString()
+                                .replace('\\', '/')
+                            if (!includedZipPaths.add(zipPath)) continue
+
+                            val bytesToCopy = minOf(sourceFile.length().coerceAtLeast(0L), spec.byteLength)
+                            val zipEntry = ZipArchiveEntry(zipPath).apply {
+                                size = bytesToCopy
+                            }
+                            zos.putArchiveEntry(zipEntry)
+                            copyExactBytes(sourceFile, zos, bytesToCopy)
+                            zos.closeArchiveEntry()
+                            filesWritten += 1
+                        }
+
+                        // 2. Include non-db metadata from targetWorldFolderName directly at ZIP root.
+                        canonicalTargetWorld.walkTopDown()
+                            .onEnter { dir -> !Files.isSymbolicLink(dir.toPath()) }
+                            .forEach { entryFile ->
+                                if (entryFile == canonicalTargetWorld) return@forEach
+                                val entryPath = entryFile.toPath()
+                                if (Files.isSymbolicLink(entryPath)) return@forEach
+                                if (!Files.isRegularFile(entryPath, LinkOption.NOFOLLOW_LINKS)) return@forEach
+                                val canonicalEntry = entryFile.canonicalFile.toPath()
+                                if (!canonicalEntry.startsWith(canonicalTargetWorldPath)) return@forEach
+
+                                val zipPath = canonicalTargetWorldPath.relativize(canonicalEntry)
+                                    .toString()
+                                    .replace('\\', '/')
+                                if (zipPath == "db" || zipPath.startsWith("db/")) return@forEach
+                                if (!includedZipPaths.add(zipPath)) return@forEach
+
+                                val zipEntry = ZipArchiveEntry(zipPath).apply {
+                                    size = entryFile.length().coerceAtLeast(0L)
+                                }
+                                zos.putArchiveEntry(zipEntry)
+                                FileInputStream(entryFile).use { input -> input.copyTo(zos) }
+                                zos.closeArchiveEntry()
+                                filesWritten += 1
+                            }
+
+                        zos.finish()
+                        zos.flush()
+                        fos.fd.sync()
+                    }
+                }
+
+                if (filesWritten == 0) {
+                    throw IOException("Hot snapshot did not contain any files for world '$targetWorldFolderName'")
+                }
+
+                moveAtomically(partFile, outputZipFile)
+                Result.success(filesWritten)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                Result.failure(t)
+            } finally {
+                tempZip?.delete()
+                withContext(NonCancellable) {
+                    runCatching { serverManager.sendCommand("save resume") }
+                }
             }
         }
     }

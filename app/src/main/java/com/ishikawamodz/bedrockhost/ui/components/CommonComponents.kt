@@ -384,6 +384,11 @@ object SystemSettingsHelper {
         return launchWithFallback(context, primary, Intent(Settings.ACTION_SETTINGS))
     }
 
+    fun openNotificationPolicyAccessSettings(context: Context): Boolean {
+        val primary = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+        return launchWithFallback(context, primary, Intent(Settings.ACTION_SETTINGS))
+    }
+
     fun openAppDetailsSettings(context: Context): Boolean {
         val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
