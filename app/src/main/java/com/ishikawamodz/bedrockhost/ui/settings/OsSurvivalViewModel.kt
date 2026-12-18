@@ -42,6 +42,7 @@ data class OsSurvivalUiState(
     val rootPriorityBoostEnabled: Boolean = false,
     val rootPinBigCoresEnabled: Boolean = true,
     val rootTrimBackgroundAppsEnabled: Boolean = false,
+    val rootPerformanceGovernorEnabled: Boolean = false,
     val isTestingRoot: Boolean = false,
     val rootProbeResult: Boolean? = null,
     val scheduledHotBackupIntervalHours: Int = 0,
@@ -126,6 +127,7 @@ class OsSurvivalViewModel(
             rootPriorityBoostEnabled = snap.rootPriorityBoostEnabled,
             rootPinBigCoresEnabled = snap.rootPinBigCoresEnabled,
             rootTrimBackgroundAppsEnabled = snap.rootTrimBackgroundAppsEnabled,
+            rootPerformanceGovernorEnabled = snap.rootPerformanceGovernorEnabled,
             isTestingRoot = rootProbe.isTestingRoot,
             rootProbeResult = rootProbe.rootProbeResult,
             scheduledHotBackupIntervalHours = settings.scheduledHotBackupIntervalHours,
@@ -212,6 +214,12 @@ class OsSurvivalViewModel(
     fun setRootTrimBackgroundAppsEnabled(enabled: Boolean) {
         viewModelScope.launch {
             serverRepository.setRootTrimBackgroundAppsEnabled(enabled)
+        }
+    }
+
+    fun setRootPerformanceGovernorEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            serverRepository.setRootPerformanceGovernorEnabled(enabled)
         }
     }
 

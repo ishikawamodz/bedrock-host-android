@@ -51,6 +51,7 @@ data class VanillaSafeDiffPreviewState(
     val visible: Boolean = false,
     val diffs: List<PropertyDiffEntry> = emptyList(),
     val cpuCores: Int = 1,
+    val isRootChroot: Boolean = false,
 )
 
 @Immutable
@@ -68,6 +69,10 @@ data class ConfigUiState(
     val rawValidationError: String? = null,
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
     val dynaCacheSizeBytes: Long = 0L,
+    val rootChrootEnabled: Boolean = false,
+    val activeBackendLabel: String = "PRoot + Box64",
+    val isRootChrootActive: Boolean = false,
+    val lastBackendFallbackReason: String? = null,
 )
 
 private data class ConfigLocalState(
@@ -90,6 +95,7 @@ class ConfigViewModel(
     private val onEngineFlagsChanged: (link2SymlinkEnabled: Boolean, forceNoSeccomp: Boolean) -> Unit = { _, _ -> },
     private val cpuCoresProvider: () -> Int = { Runtime.getRuntime().availableProcessors().coerceAtLeast(1) },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val adaptiveRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine? = null,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(ConfigLocalState())
@@ -121,6 +127,17 @@ class ConfigViewModel(
             runtime.isRunningOrStarting &&
             runtime.activeServer?.id == selected.id
         val isLoadedForSelected = selected != null && local.loadedForServerId == selected.id
+        val rootChrootActive = if (runtime.isRunningOrStarting) {
+            adaptiveRuntimeEngine?.isRootChrootActive == true
+        } else {
+            false
+        }
+        val backendLabel = when {
+            runtime.isRunningOrStarting && rootChrootActive -> "Root Chroot"
+            runtime.isRunningOrStarting -> "PRoot + Box64"
+            storeSnap.rootChrootEnabled -> "Root Chroot"
+            else -> "PRoot + Box64"
+        }
         ConfigUiState(
             selectedServer = selected,
             serverSettings = settings,
@@ -135,6 +152,10 @@ class ConfigViewModel(
             rawValidationError = if (isLoadedForSelected) local.rawValidationError else null,
             vanillaSafePreview = if (isLoadedForSelected) local.vanillaSafePreview else VanillaSafeDiffPreviewState(),
             dynaCacheSizeBytes = local.dynaCacheSizeBytes,
+            rootChrootEnabled = storeSnap.rootChrootEnabled,
+            activeBackendLabel = backendLabel,
+            isRootChrootActive = rootChrootActive,
+            lastBackendFallbackReason = adaptiveRuntimeEngine?.lastFallbackReason,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -324,7 +345,8 @@ class ConfigViewModel(
 
     fun openVanillaSafePreview() {
         val current = localState.value
-        val selectedId = uiState.value.selectedServer?.id
+        val state = uiState.value
+        val selectedId = state.selectedServer?.id
         if (selectedId != null && current.loadedForServerId != selectedId) return
         val baseDoc = if (current.editorMode == ConfigEditorMode.RAW) {
             ServerPropertiesStore.parse(current.rawText)
@@ -332,13 +354,19 @@ class ConfigViewModel(
             current.document
         }
         val cores = cpuCoresProvider().coerceAtLeast(1)
-        val diffs = ServerPropertiesStore.previewVanillaSafeOptimizations(baseDoc, cores)
+        val isRootChroot = state.rootChrootEnabled
+        val diffs = ServerPropertiesStore.previewVanillaSafeOptimizations(
+            document = baseDoc,
+            cpuCores = cores,
+            isRootChroot = isRootChroot,
+        )
         localState.update {
             it.copy(
                 vanillaSafePreview = VanillaSafeDiffPreviewState(
                     visible = true,
                     diffs = diffs,
                     cpuCores = cores,
+                    isRootChroot = isRootChroot,
                 ),
             )
         }
@@ -363,9 +391,11 @@ class ConfigViewModel(
             state.document
         }
         val cores = state.vanillaSafePreview.cpuCores.coerceAtLeast(1)
+        val isRootChroot = state.vanillaSafePreview.isRootChroot
         val (updatedDoc, appliedDiffs) = ServerPropertiesStore.applyVanillaSafeOptimizations(
             document = baseDoc,
             cpuCores = cores,
+            isRootChroot = isRootChroot,
         )
 
         viewModelScope.launch {
@@ -420,6 +450,13 @@ class ConfigViewModel(
                 it.copy(box64Preset = preset)
             }
             messages.trySend("Box64 preset set to ${preset.displayName}")
+        }
+    }
+
+    fun setRootChrootEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            serverRepository.setRootChrootEnabled(enabled)
+            adaptiveRuntimeEngine?.preferRootChroot = enabled
         }
     }
 
@@ -518,6 +555,7 @@ class ConfigViewModel(
         private val serverManager: ServerManager,
         private val box64CacheDir: File?,
         private val onEngineFlagsChanged: (Boolean, Boolean) -> Unit,
+        private val adaptiveRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -526,6 +564,7 @@ class ConfigViewModel(
                 serverManager = serverManager,
                 box64CacheDir = box64CacheDir,
                 onEngineFlagsChanged = onEngineFlagsChanged,
+                adaptiveRuntimeEngine = adaptiveRuntimeEngine,
             ) as T
         }
     }

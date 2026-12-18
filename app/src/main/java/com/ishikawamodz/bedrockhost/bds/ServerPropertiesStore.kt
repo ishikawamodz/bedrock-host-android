@@ -259,22 +259,31 @@ object ServerPropertiesStore {
         return diffs
     }
 
-    fun smartMaxThreads(cpuCores: Int): Int {
-        return (cpuCores.coerceAtLeast(1) / 2).coerceIn(1, 4)
+    fun smartMaxThreads(cpuCores: Int, isRootChroot: Boolean = false): Int {
+        val cores = cpuCores.coerceAtLeast(1)
+        return if (isRootChroot) {
+            (cores - 2).coerceIn(2, 6)
+        } else {
+            (cores / 2).coerceIn(1, 4)
+        }
     }
 
-    fun vanillaSafeRecommendations(cpuCores: Int): Map<String, String> = linkedMapOf(
+    fun vanillaSafeRecommendations(
+        cpuCores: Int,
+        isRootChroot: Boolean = false,
+    ): Map<String, String> = linkedMapOf(
         "compression-algorithm" to "snappy",
         "compression-threshold" to "256",
-        "max-threads" to smartMaxThreads(cpuCores).toString(),
+        "max-threads" to smartMaxThreads(cpuCores, isRootChroot = isRootChroot).toString(),
         "content-log-file-enabled" to "false",
     )
 
     fun previewVanillaSafeOptimizations(
         document: ServerPropertiesDocument,
         cpuCores: Int = Runtime.getRuntime().availableProcessors(),
+        isRootChroot: Boolean = false,
     ): List<PropertyDiffEntry> {
-        val target = vanillaSafeRecommendations(cpuCores)
+        val target = vanillaSafeRecommendations(cpuCores, isRootChroot = isRootChroot)
         val diffs = mutableListOf<PropertyDiffEntry>()
         for ((key, recommended) in target) {
             val current = document[key]
@@ -292,8 +301,13 @@ object ServerPropertiesStore {
     fun applyVanillaSafeOptimizations(
         document: ServerPropertiesDocument,
         cpuCores: Int = Runtime.getRuntime().availableProcessors(),
+        isRootChroot: Boolean = false,
     ): Pair<ServerPropertiesDocument, List<PropertyDiffEntry>> {
-        val diffs = previewVanillaSafeOptimizations(document, cpuCores)
+        val diffs = previewVanillaSafeOptimizations(
+            document = document,
+            cpuCores = cpuCores,
+            isRootChroot = isRootChroot,
+        )
         if (diffs.isEmpty()) {
             return document to emptyList()
         }
@@ -307,9 +321,14 @@ object ServerPropertiesStore {
     fun applyVanillaSafeOptimizationsToFile(
         file: File,
         cpuCores: Int = Runtime.getRuntime().availableProcessors(),
+        isRootChroot: Boolean = false,
     ): List<PropertyDiffEntry> {
         val doc = readFile(file)
-        val (updated, diffs) = applyVanillaSafeOptimizations(doc, cpuCores)
+        val (updated, diffs) = applyVanillaSafeOptimizations(
+            document = doc,
+            cpuCores = cpuCores,
+            isRootChroot = isRootChroot,
+        )
         if (diffs.isNotEmpty()) {
             writeAtomicWithBackup(file, updated)
         }

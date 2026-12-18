@@ -166,6 +166,7 @@ class ServerForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
     private var startOrRestartJob: Job? = null
+    private var stopJob: Job? = null
     private var prioritySecondPassJob: Job? = null
     private var activatedRunKey: Pair<Long, Long>? = null
     private var isTransitioningStartOrRestart: Boolean = false
@@ -202,7 +203,7 @@ class ServerForegroundService : Service() {
                 statusTextForState(manager.runtimeState.value.serverState, port)
             else -> getString(R.string.notification_status_starting)
         }
-        promoteToForeground(
+        val promoted = promoteToForeground(
             buildHostingNotification(
                 serverName = label,
                 statusText = initialStatusText,
@@ -213,7 +214,14 @@ class ServerForegroundService : Service() {
 
         when (action) {
             ACTION_START -> {
+                if (stopJob?.isActive == true) {
+                    return START_NOT_STICKY
+                }
                 if (isTransitioningStartOrRestart || manager.runtimeState.value.isRunningOrStarting) {
+                    return START_NOT_STICKY
+                }
+                if (!promoted) {
+                    stopGracefullyAndRelease()
                     return START_NOT_STICKY
                 }
                 val payload = parseStartPayload(intent, port)
@@ -225,6 +233,13 @@ class ServerForegroundService : Service() {
             }
 
             ACTION_RESTART -> {
+                if (stopJob?.isActive == true) {
+                    return START_NOT_STICKY
+                }
+                if (!promoted && !isTransitioningStartOrRestart && !manager.runtimeState.value.isRunningOrStarting) {
+                    stopGracefullyAndRelease()
+                    return START_NOT_STICKY
+                }
                 val payload = parseStartPayload(intent, port)
                 if (payload == null) {
                     if (!isTransitioningStartOrRestart && !manager.runtimeState.value.isRunningOrStarting) {
@@ -241,24 +256,34 @@ class ServerForegroundService : Service() {
             }
 
             ACTION_STOP -> {
+                if (stopJob?.isActive == true) {
+                    return START_NOT_STICKY
+                }
                 startOrRestartJob?.cancel()
                 startOrRestartJob = null
                 stateObserverJob?.cancel()
                 stateObserverJob = null
                 isTransitioningStartOrRestart = false
                 teardownPriorityAndAutomation()
-                serviceScope.launch {
-                    manager.stopServer()
-                    val playit = (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager
-                    if (playit != null && playit.status.value.running) {
-                        playit.stop()
+                stopJob = serviceScope.launch {
+                    try {
+                        manager.stopServer()
+                        val playit = (application as? BedrockHostApplication)?.appContainer?.playitTunnelManager
+                        if (playit != null && playit.status.value.running) {
+                            playit.stop()
+                        }
+                    } finally {
+                        stopJob = null
+                        stopGracefullyAndRelease()
                     }
-                    stopGracefullyAndRelease()
                 }
             }
 
             else -> {
-                if (!isTransitioningStartOrRestart && !manager.runtimeState.value.isRunningOrStarting) {
+                if (stopJob?.isActive != true &&
+                    !isTransitioningStartOrRestart &&
+                    !manager.runtimeState.value.isRunningOrStarting
+                ) {
                     stopGracefullyAndRelease()
                 }
             }
@@ -301,6 +326,7 @@ class ServerForegroundService : Service() {
                 if (appContainer != null) {
                     appContainer.prootRuntimeEngine.enableLink2Symlink = payload.link2SymlinkEnabled
                     appContainer.prootRuntimeEngine.forceNoSeccomp = payload.forceNoSeccomp
+                    appContainer.adaptiveRuntimeEngine.preferRootChroot = snap?.rootChrootEnabled == true
                     val runtimeReady = try {
                         withContext(Dispatchers.IO) {
                             appContainer.runtimeProvisioner.isRuntimeReady()
@@ -472,6 +498,8 @@ class ServerForegroundService : Service() {
     override fun onDestroy() {
         startOrRestartJob?.cancel()
         startOrRestartJob = null
+        stopJob?.cancel()
+        stopJob = null
         stateObserverJob?.cancel()
         stateObserverJob = null
         isTransitioningStartOrRestart = false
@@ -552,7 +580,7 @@ class ServerForegroundService : Service() {
                     ServerState.Stopped,
                     is ServerState.Failed,
                     -> {
-                        if (!isTransitioningStartOrRestart && sawActiveState) {
+                        if (!isTransitioningStartOrRestart && sawActiveState && stopJob?.isActive != true) {
                             stopGracefullyAndRelease()
                         }
                     }
@@ -588,6 +616,7 @@ class ServerForegroundService : Service() {
                 rootPriorityBoostEnabled = snap.rootPriorityBoostEnabled,
                 rootPinBigCoresEnabled = snap.rootPinBigCoresEnabled,
                 rootTrimBackgroundAppsEnabled = snap.rootTrimBackgroundAppsEnabled,
+                rootPerformanceGovernorEnabled = snap.rootPerformanceGovernorEnabled,
             )
 
             if (focusConfig.focusPriorityModeEnabled) {
@@ -645,22 +674,31 @@ class ServerForegroundService : Service() {
     private fun stopGracefullyAndRelease() {
         teardownPriorityAndAutomation()
         releaseHostingLocks()
-        androidx.core.app.ServiceCompat.stopForeground(
-            this,
-            androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE,
-        )
+        runCatching {
+            androidx.core.app.ServiceCompat.stopForeground(
+                this,
+                androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE,
+            )
+        }
         stopSelf()
     }
 
-    private fun promoteToForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun promoteToForeground(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
         }
     }
 

@@ -138,6 +138,8 @@ data class HostStoreSnapshot(
     val rootPriorityBoostEnabled: Boolean = false,
     val rootPinBigCoresEnabled: Boolean = true,
     val rootTrimBackgroundAppsEnabled: Boolean = false,
+    val rootChrootEnabled: Boolean = false,
+    val rootPerformanceGovernorEnabled: Boolean = false,
 ) {
     val selectedServer: ServerInstance?
         get() = servers.firstOrNull { it.id == selectedServerId } ?: servers.firstOrNull()
@@ -470,6 +472,14 @@ class ServerRepository(
 
     suspend fun setRootTrimBackgroundAppsEnabled(enabled: Boolean) {
         store.update { it.copy(rootTrimBackgroundAppsEnabled = enabled) }
+    }
+
+    suspend fun setRootChrootEnabled(enabled: Boolean) {
+        store.update { it.copy(rootChrootEnabled = enabled) }
+    }
+
+    suspend fun setRootPerformanceGovernorEnabled(enabled: Boolean) {
+        store.update { it.copy(rootPerformanceGovernorEnabled = enabled) }
     }
 
     suspend fun saveConsoleMacros(macros: List<ConsoleMacro>): Result<List<ConsoleMacro>> {

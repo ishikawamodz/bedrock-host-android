@@ -144,9 +144,20 @@ class ConfigAndPresetGateTest {
         assertEquals("Test World", savedDoc["server-name"])
         assertTrue(propsFile.readText().contains("# Preserve this comment"))
 
-        // Subsequent preview reports zero diffs
+        // Subsequent preview reports zero diffs under PRoot
         vm.openVanillaSafePreview()
         assertTrue(vm.uiState.value.vanillaSafePreview.diffs.isEmpty())
+
+        // Enabling Root Chroot updates Vanilla-Safe recommendation to max-threads=6 on 8 cores
+        vm.setRootChrootEnabled(true)
+        advanceUntilIdle()
+        vm.openVanillaSafePreview()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.vanillaSafePreview.isRootChroot)
+        assertEquals(
+            listOf(PropertyDiffEntry("max-threads", "4", "6")),
+            vm.uiState.value.vanillaSafePreview.diffs,
+        )
 
         collectJob.cancel()
         manager.shutdown()
@@ -180,6 +191,12 @@ class ConfigAndPresetGateTest {
         assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
         assertEquals("Default", vm.uiState.value.selectedServer?.box64Preset?.displayName)
 
+        // Switching to PERFORMANCE commits immediately without dialog gate
+        vm.requestBox64Preset(Box64Preset.PERFORMANCE)
+        advanceUntilIdle()
+        assertEquals(Box64Preset.PERFORMANCE, repo.snapshot.first().selectedServer?.box64Preset)
+        assertEquals(Box64Preset.PERFORMANCE, vm.uiState.value.selectedServer?.box64Preset)
+
         // Switching to SAFE commits immediately without dialog gate
         vm.requestBox64Preset(Box64Preset.SAFE)
         advanceUntilIdle()
@@ -191,6 +208,13 @@ class ConfigAndPresetGateTest {
         advanceUntilIdle()
         assertEquals(Box64Preset.BALANCED, repo.snapshot.first().selectedServer?.box64Preset)
         assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
+
+        // Toggling rootChrootEnabled persists and scales Vanilla-Safe max-threads to 6 on 8 cores
+        assertFalse(vm.uiState.value.rootChrootEnabled)
+        vm.setRootChrootEnabled(true)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.rootChrootEnabled)
+        assertTrue(repo.snapshot.first().rootChrootEnabled)
 
         // Manual Clear DynaCache removes cache files and resets byte counter
         assertTrue(staleCacheFile.exists())

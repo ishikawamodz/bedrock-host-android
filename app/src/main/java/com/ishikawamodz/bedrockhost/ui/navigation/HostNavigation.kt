@@ -634,6 +634,7 @@ fun HostRootScreen(
                 appContainer.prootRuntimeEngine.enableLink2Symlink = link2Symlink
                 appContainer.prootRuntimeEngine.forceNoSeccomp = forceNoSeccomp
             },
+            adaptiveRuntimeEngine = appContainer.adaptiveRuntimeEngine,
         ),
     )
     val filesViewModel: FilesViewModel = viewModel(

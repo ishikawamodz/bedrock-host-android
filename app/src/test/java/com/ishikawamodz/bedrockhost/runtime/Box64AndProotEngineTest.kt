@@ -54,8 +54,12 @@ class Box64AndProotEngineTest {
 
     @Test
     fun `Box64Preset sets exact upstream env vars and never sets BOX64_DYNACACHE_COMPRESS`() {
-        assertEquals(listOf(Box64Preset.BALANCED, Box64Preset.SAFE), Box64Preset.entries)
+        assertEquals(
+            listOf(Box64Preset.BALANCED, Box64Preset.PERFORMANCE, Box64Preset.SAFE),
+            Box64Preset.entries,
+        )
         assertEquals("Default", Box64Preset.BALANCED.displayName)
+        assertEquals("Performance", Box64Preset.PERFORMANCE.displayName)
         assertEquals("Safe", Box64Preset.SAFE.displayName)
 
         val balanced = Box64Preset.BALANCED.toEnvMap()
@@ -81,6 +85,36 @@ class Box64AndProotEngineTest {
         )
         assertFalse(balanced.containsKey("BOX64_DYNACACHE_COMPRESS"))
         assertFalse(balanced.containsKey("BOX64_DYNAREC_PAUSE"))
+
+        val performance = Box64Preset.PERFORMANCE.toEnvMap()
+        assertEquals(
+            mapOf(
+                "BOX64_DYNAREC" to "1",
+                "BOX64_DYNAREC_BIGBLOCK" to "2",
+                "BOX64_DYNAREC_CALLRET" to "1",
+                "BOX64_DYNAREC_FORWARD" to "512",
+                "BOX64_DYNAREC_STRONGMEM" to "1",
+                "BOX64_DYNAREC_SAFEFLAGS" to "1",
+                "BOX64_DYNAREC_WEAKBARRIER" to "1",
+                "BOX64_DYNAREC_NATIVEFLAGS" to "1",
+                "BOX64_DYNAREC_FASTROUND" to "1",
+                "BOX64_DYNAREC_FASTNAN" to "1",
+                "BOX64_DYNACACHE" to "1",
+                "BOX64_DYNACACHE_LIMIT" to "256",
+                "BOX64_DYNACACHE_FOLDER" to "/box64_cache",
+                "BOX64_NOBANNER" to "1",
+                "BOX64_LOG" to "0",
+            ),
+            performance,
+        )
+        val perfNoCachePaused = Box64Preset.PERFORMANCE.toEnvMap(
+            dynaCacheEnabled = false,
+            dynarecPause = true,
+        )
+        assertEquals("0", perfNoCachePaused["BOX64_DYNACACHE"])
+        assertFalse(perfNoCachePaused.containsKey("BOX64_DYNACACHE_LIMIT"))
+        assertFalse(perfNoCachePaused.containsKey("BOX64_DYNACACHE_FOLDER"))
+        assertEquals("1", perfNoCachePaused["BOX64_DYNAREC_PAUSE"])
 
         val balancedPaused = Box64Preset.BALANCED.toEnvMap(dynarecPause = true)
         assertEquals("1", balancedPaused["BOX64_DYNAREC_PAUSE"])
@@ -134,6 +168,8 @@ class Box64AndProotEngineTest {
         assertTrue(File(engine.rootfsDir, "server").isDirectory)
         assertTrue(File(engine.rootfsDir, "box64_cache").isDirectory)
         assertTrue(File(engine.rootfsDir, "tmp").isDirectory)
+        assertTrue(File(engine.rootfsDir, "dev/pts").isDirectory)
+        assertTrue(File(engine.rootfsDir, "sys").isDirectory)
         assertEquals(
             511, // 0777
             posix.chmodCalls.last { it.path == File(engine.rootfsDir, "tmp").absolutePath }.mode,
@@ -146,6 +182,14 @@ class Box64AndProotEngineTest {
         assertTrue(
             File(engine.rootfsDir, "etc/passwd").readText()
                 .contains("aid_10442:x:10442:10442::/server:/bin/sh"),
+        )
+        assertTrue(
+            File(engine.rootfsDir, "etc/group").readText()
+                .contains("aid_inet:x:3003:aid_10442"),
+        )
+        assertEquals(
+            420,
+            posix.chmodCalls.last { it.path == File(engine.rootfsDir, "etc/group").absolutePath }.mode,
         )
         val statText = engine.fakeProcStatFile.readText()
         assertTrue(statText.contains("cpu0 "))
@@ -554,5 +598,61 @@ class Box64AndProotEngineTest {
             assertEquals(2, attempt)
             assertFalse(recordedEnvs[0].containsKey("PROOT_NO_SECCOMP"))
             assertEquals("1", recordedEnvs[1]["PROOT_NO_SECCOMP"])
+        }
+
+    @Test
+    fun `ProotRuntimeEngine launch absorbs abrupt IOException on stdout and stderr during process stop`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("proot-ioe-files")
+            val cacheDir = tempFolder.newFolder("proot-ioe-cache")
+            val nativeLibDir = tempFolder.newFolder("proot-ioe-libs")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+            val serverDir = File(filesDir, "servers/s1").apply { mkdirs() }
+
+            val engine = ProotRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                nativeLibraryDir = nativeLibDir,
+                posixOps = JvmPosixOps(),
+                processExecutor = ProcessExecutor { _, _, _ ->
+                    object : ManagedChildProcess {
+                        override val pid: Long = 8080L
+                        override val stdoutStream: InputStream = object : InputStream() {
+                            private var sent = false
+                            override fun read(): Int = throw java.io.IOException("Stream closed")
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                if (!sent) {
+                                    sent = true
+                                    val data = "[INFO] Server stopping...\n".toByteArray(StandardCharsets.UTF_8)
+                                    System.arraycopy(data, 0, b, off, data.size)
+                                    return data.size
+                                }
+                                throw java.io.IOException("Pipe broken on stop")
+                            }
+                        }
+                        override val stderrStream: InputStream = object : InputStream() {
+                            override fun read(): Int = throw java.io.IOException("Stderr closed")
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                throw java.io.IOException("Stderr closed")
+                            }
+                        }
+                        override val stdinStream: OutputStream = ByteArrayOutputStream()
+                        override fun waitForExit(): Int = 0
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() = Unit
+                    }
+                },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            val handle = engine.launch(
+                RuntimeLaunchSpec(
+                    workingDirectory = "/server",
+                    command = listOf("/usr/local/bin/box64", "/server/bedrock_server"),
+                    bindMounts = mapOf(serverDir.absolutePath to "/server"),
+                ),
+            )
+            assertEquals(0, handle.exitCode.await())
         }
 }

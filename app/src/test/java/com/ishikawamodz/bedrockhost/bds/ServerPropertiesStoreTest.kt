@@ -183,4 +183,29 @@ class ServerPropertiesStoreTest {
         assertEquals(v3, propsFile.readText())
         assertEquals(v2, backupFile.readText())
     }
+
+    @Test
+    fun `smartMaxThreads and Vanilla-Safe recommendations scale cleanly for PRoot vs Root Chroot`() {
+        // PRoot: (cores / 2).coerceIn(1, 4)
+        assertEquals(1, ServerPropertiesStore.smartMaxThreads(1, isRootChroot = false))
+        assertEquals(2, ServerPropertiesStore.smartMaxThreads(4, isRootChroot = false))
+        assertEquals(4, ServerPropertiesStore.smartMaxThreads(8, isRootChroot = false))
+        assertEquals(4, ServerPropertiesStore.smartMaxThreads(12, isRootChroot = false))
+
+        // Root Chroot: (cores - 2).coerceIn(2, 6)
+        assertEquals(2, ServerPropertiesStore.smartMaxThreads(2, isRootChroot = true))
+        assertEquals(2, ServerPropertiesStore.smartMaxThreads(4, isRootChroot = true))
+        assertEquals(6, ServerPropertiesStore.smartMaxThreads(8, isRootChroot = true))
+        assertEquals(6, ServerPropertiesStore.smartMaxThreads(12, isRootChroot = true))
+
+        val doc = ServerPropertiesStore.parse("max-threads=8\ncompression-algorithm=zlib\n")
+        val prootDiffs = ServerPropertiesStore.previewVanillaSafeOptimizations(doc, cpuCores = 8, isRootChroot = false)
+        assertEquals("4", prootDiffs.first { it.key == "max-threads" }.newValue)
+
+        val rootChrootDiffs = ServerPropertiesStore.previewVanillaSafeOptimizations(doc, cpuCores = 8, isRootChroot = true)
+        assertEquals("6", rootChrootDiffs.first { it.key == "max-threads" }.newValue)
+
+        val (updated, _) = ServerPropertiesStore.applyVanillaSafeOptimizations(doc, cpuCores = 8, isRootChroot = true)
+        assertEquals("6", updated["max-threads"])
+    }
 }

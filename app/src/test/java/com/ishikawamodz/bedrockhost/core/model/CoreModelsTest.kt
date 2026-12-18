@@ -117,9 +117,21 @@ class CoreModelsTest {
 
     @Test
     fun `Box64Preset presets provide non-empty dynarec overrides`() {
+        assertEquals(
+            listOf(Box64Preset.BALANCED, Box64Preset.PERFORMANCE, Box64Preset.SAFE),
+            Box64Preset.entries,
+        )
         for (preset in Box64Preset.entries) {
             assertTrue(preset.displayName.isNotBlank())
             assertEquals("1", preset.envOverrides["BOX64_DYNAREC"])
+            val instance = ServerInstance(
+                id = "srv-${preset.name.lowercase()}",
+                name = "Test ${preset.displayName}",
+                box64Preset = preset,
+                createdAtEpochMs = 1L,
+            )
+            val decoded = json.decodeFromString<ServerInstance>(json.encodeToString(instance))
+            assertEquals(preset, decoded.box64Preset)
         }
     }
 }

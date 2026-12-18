@@ -174,11 +174,27 @@ class BedrockVanillaAdapter(
                         ?: 10
                 }
 
-                currentPhase = "Launching PRoot + Box64"
-                _state.value = ServerState.Preparing("Launching PRoot + Box64...")
-                emitHostLog("Launching PRoot + Box64...")
+                currentPhase = "Launching server runtime"
+                _state.value = ServerState.Preparing("Launching server runtime...")
+                emitHostLog("Launching server runtime...")
 
-                runtimeEngine.launch(spec)
+                val launched = runtimeEngine.launch(spec)
+                when (runtimeEngine) {
+                    is AdaptiveRuntimeEngine -> {
+                        runtimeEngine.lastFallbackReason?.let { reason ->
+                            emitHostLog(reason)
+                        }
+                        val backendLabel = if (runtimeEngine.isRootChrootActive) {
+                            "Root chroot + Box64"
+                        } else {
+                            "PRoot + Box64"
+                        }
+                        emitHostLog("Runtime backend: $backendLabel")
+                    }
+                    is RootChrootRuntimeEngine -> emitHostLog("Runtime backend: Root chroot + Box64")
+                    else -> emitHostLog("Runtime backend: PRoot + Box64")
+                }
+                launched
             }
 
             activeHandle = handle

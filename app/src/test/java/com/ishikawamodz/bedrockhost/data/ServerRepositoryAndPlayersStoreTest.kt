@@ -168,16 +168,18 @@ class ServerRepositoryAndPlayersStoreTest {
         assertEquals(1, decoded.servers.size)
         assertEquals(Box64Preset.BALANCED, decoded.servers.single().box64Preset)
         assertEquals("Default", decoded.servers.single().box64Preset.displayName)
-        // Backward-compatible defaults for M4.5B fields omitted from legacy snapshots
+        // Backward-compatible defaults for M4.5B and M4.5P fields omitted from legacy snapshots
         assertFalse(decoded.onboardingCompleted)
         assertFalse(decoded.leanHostModeEnabled)
         assertFalse(decoded.autoOledOnServerStart)
+        assertFalse(decoded.rootChrootEnabled)
+        assertFalse(decoded.rootPerformanceGovernorEnabled)
         assertEquals(DEFAULT_CONSOLE_MACROS, decoded.consoleMacros)
         assertFalse(decoded.settingsFor("srv-legacy").autoStartPlayitOnBoot)
     }
 
     @Test
-    fun `ServerRepository persists onboarding, Lean Mode, Auto-OLED, Auto-Playit, and validated ConsoleMacros`() =
+    fun `ServerRepository persists onboarding, Lean Mode, Auto-OLED, Auto-Playit, root performance flags, and validated ConsoleMacros`() =
         runTest {
             val repo = ServerRepository(
                 store = InMemoryHostStateStore(),
@@ -191,6 +193,8 @@ class ServerRepositoryAndPlayersStoreTest {
             assertFalse(initial.onboardingCompleted)
             assertFalse(initial.leanHostModeEnabled)
             assertFalse(initial.autoOledOnServerStart)
+            assertFalse(initial.rootChrootEnabled)
+            assertFalse(initial.rootPerformanceGovernorEnabled)
             assertFalse(initial.settingsFor(serverId).autoStartPlayitOnBoot)
             assertEquals(
                 listOf("time set day", "weather clear", "list", "reload", "save query"),
@@ -200,12 +204,16 @@ class ServerRepositoryAndPlayersStoreTest {
             repo.setOnboardingCompleted(true)
             repo.setLeanHostModeEnabled(true)
             repo.setAutoOledOnServerStart(true)
+            repo.setRootChrootEnabled(true)
+            repo.setRootPerformanceGovernorEnabled(true)
             repo.updateServerSettings(serverId) { it.copy(autoStartPlayitOnBoot = true) }
 
             val updated = repo.snapshot.first()
             assertTrue(updated.onboardingCompleted)
             assertTrue(updated.leanHostModeEnabled)
             assertTrue(updated.autoOledOnServerStart)
+            assertTrue(updated.rootChrootEnabled)
+            assertTrue(updated.rootPerformanceGovernorEnabled)
             assertTrue(updated.settingsFor(serverId).autoStartPlayitOnBoot)
 
             // Invalid macro commands containing newlines / control chars are rejected

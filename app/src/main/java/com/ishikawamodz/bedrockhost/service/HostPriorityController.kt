@@ -48,6 +48,7 @@ data class FocusPriorityConfig(
     val rootPriorityBoostEnabled: Boolean = false,
     val rootPinBigCoresEnabled: Boolean = true,
     val rootTrimBackgroundAppsEnabled: Boolean = false,
+    val rootPerformanceGovernorEnabled: Boolean = false,
 )
 
 data class PriorityActivationResult(
@@ -56,6 +57,7 @@ data class PriorityActivationResult(
     val rootBoostApplied: Boolean = false,
     val rootBigCoreMask: String? = null,
     val rootTrimmedBackgroundApps: Boolean = false,
+    val rootGovernorLocked: Boolean = false,
     val rootSkippedReason: String? = null,
 )
 
@@ -63,6 +65,7 @@ data class PriorityActivationResult(
  * Computes big/performance CPU affinity bitmasks from heterogeneous ARM64 sysfs frequency tables.
  */
 object CpuCoreMaskCalculator {
+    const val DEFAULT_MIN_BIG_CORES: Int = 4
     internal val HEX_MASK_REGEX = Regex("^[0-9a-f]{1,16}$")
     private val CPU_DIR_REGEX = Regex("^cpu(\\d+)$")
 
@@ -114,10 +117,13 @@ object CpuCoreMaskCalculator {
 
     /**
      * Selects all cores whose max frequency strictly exceeds the minimum frequency across readable
-     * cores, returning a validated lowercase hex bitmask (e.g., `"f0"`, `"fe"`, `"c0"`), or `null`
-     * on symmetric or unreadable topologies.
+     * cores, returning a validated lowercase hex bitmask (e.g., `"f0"`, `"fe"`), or `null` when
+     * fewer than [minBigCores] big cores exist or on symmetric/unreadable topologies.
      */
-    fun calculateBigCoreHexMask(coreMaxFreqKhz: Map<Int, Long>): String? {
+    fun calculateBigCoreHexMask(
+        coreMaxFreqKhz: Map<Int, Long>,
+        minBigCores: Int = DEFAULT_MIN_BIG_CORES,
+    ): String? {
         val valid = coreMaxFreqKhz.filter { (cpu, freq) -> cpu in 0..63 && freq > 0L }
         if (valid.size < 2) return null
 
@@ -126,18 +132,23 @@ object CpuCoreMaskCalculator {
         if (maxFreq <= minFreq) return null
 
         var mask = 0UL
+        var bigCoreCount = 0
         for ((cpu, freq) in valid) {
             if (freq > minFreq) {
                 mask = mask or (1UL shl cpu)
+                bigCoreCount += 1
             }
         }
-        if (mask == 0UL) return null
+        if (bigCoreCount < minBigCores.coerceAtLeast(1) || mask == 0UL) return null
         val hex = mask.toString(16).lowercase()
         return hex.takeIf { HEX_MASK_REGEX.matches(it) }
     }
 
-    fun calculateBigCoreHexMask(reader: CpuTopologyReader): String? {
-        return calculateBigCoreHexMask(reader.readCoreMaxFreqKhz())
+    fun calculateBigCoreHexMask(
+        reader: CpuTopologyReader,
+        minBigCores: Int = DEFAULT_MIN_BIG_CORES,
+    ): String? {
+        return calculateBigCoreHexMask(reader.readCoreMaxFreqKhz(), minBigCores = minBigCores)
     }
 }
 
@@ -194,10 +205,22 @@ class SystemRootCommandExecutor(
                 withTimeout(timeoutMs) {
                     coroutineScope {
                         val stdoutDeferred = async {
-                            process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                            try {
+                                process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                            } catch (t: CancellationException) {
+                                throw t
+                            } catch (_: java.io.IOException) {
+                                ""
+                            }
                         }
                         val stderrDeferred = async {
-                            process.errorStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                            try {
+                                process.errorStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                            } catch (t: CancellationException) {
+                                throw t
+                            } catch (_: java.io.IOException) {
+                                ""
+                            }
                         }
                         val code = runInterruptible { process.waitFor() }
                         RootCommandResult(
@@ -229,8 +252,9 @@ class SystemRootCommandExecutor(
 /**
  * Coordinates Focus & Priority Mode while hosting:
  * - Standard zero-root Auto-DND (preserves pre-existing user DND and restores strictly on deactivate)
- * - Strictly opt-in Root (`su`) OS priority boost (renice, ionice, big-core taskset, oom_score_adj,
- *   optional one-shot background trim) with zero cold-start probes and lifecycle-safe detached revert.
+ * - Strictly opt-in Root (`su`) OS priority boost (renice, ionice, big-core taskset for 4+ big cores,
+ *   oom_score_adj, optional one-shot background trim, and optional CPU `performance` governor lock)
+ *   with zero cold-start probes and lifecycle-safe detached revert.
  */
 class HostPriorityController(
     private val dndPolicyController: DndPolicyController,
@@ -240,6 +264,7 @@ class HostPriorityController(
     },
     private val appPidProvider: () -> Long = { Process.myPid().toLong() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val governorRestoreFile: File? = null,
 ) {
     companion object {
         const val INTERRUPTION_FILTER_ALL: Int = NotificationManager.INTERRUPTION_FILTER_ALL
@@ -247,6 +272,26 @@ class HostPriorityController(
         const val ROOT_PROBE_TIMEOUT_MS: Long = 4_000L
         const val ROOT_BOOST_TIMEOUT_MS: Long = 8_000L
         const val ROOT_REVERT_TIMEOUT_MS: Long = 4_000L
+
+        private fun quoteValidatedMarkerPath(restoreMarkerPath: String): String {
+            require(restoreMarkerPath.isNotBlank()) { "restoreMarkerPath must not be blank" }
+            require(restoreMarkerPath.startsWith('/')) {
+                "restoreMarkerPath must be absolute: $restoreMarkerPath"
+            }
+            require(
+                !restoreMarkerPath.contains('\u0000') &&
+                    !restoreMarkerPath.contains('\n') &&
+                    !restoreMarkerPath.contains('\r'),
+            ) {
+                "restoreMarkerPath contains forbidden control characters"
+            }
+            require(restoreMarkerPath.split('/').none { it == ".." }) {
+                "restoreMarkerPath must not contain '..': $restoreMarkerPath"
+            }
+            return com.ishikawamodz.bedrockhost.runtime.RootChrootRuntimeEngine.quotePosixArg(
+                restoreMarkerPath,
+            )
+        }
 
         /**
          * Builds a strictly parameterized POSIX `sh` script interpolating ONLY validated numeric
@@ -335,14 +380,81 @@ class HostPriorityController(
             }
             return "echo 0 > /proc/$appPid/oom_score_adj 2>/dev/null || true"
         }
+
+        /**
+         * Dynamically iterates `/sys/devices/system/cpu/cpufreq/policy*`, saves `policy|gov|minFreq`
+         * to [restoreMarkerPath] ONLY if the marker does not already exist (idempotent across
+         * retries/restarts), then sets `scaling_governor` to `performance` (falling back to pinning
+         * `scaling_min_freq` to `scaling_max_freq` if rejected by the kernel).
+         */
+        fun buildGovernorLockScript(restoreMarkerPath: String): String {
+            val quotedMarker = quoteValidatedMarkerPath(restoreMarkerPath)
+            return buildString {
+                appendLine("MARKER=$quotedMarker")
+                appendLine("mkdir -p \"\$(dirname \"\$MARKER\")\" 2>/dev/null || true")
+                appendLine("if [ ! -f \"\$MARKER\" ]; then")
+                appendLine("  TMP_MARKER=\"\$MARKER.tmp\"")
+                appendLine("  : > \"\$TMP_MARKER\"")
+                appendLine("  for POLICY in /sys/devices/system/cpu/cpufreq/policy*; do")
+                appendLine("    [ -d \"\$POLICY\" ] || continue")
+                appendLine("    GOV=\"\$(cat \"\$POLICY/scaling_governor\" 2>/dev/null || true)\"")
+                appendLine("    MINF=\"\$(cat \"\$POLICY/scaling_min_freq\" 2>/dev/null || true)\"")
+                appendLine("    printf '%s|%s|%s\\n' \"\$POLICY\" \"\$GOV\" \"\$MINF\" >> \"\$TMP_MARKER\"")
+                appendLine("  done")
+                appendLine("  mv \"\$TMP_MARKER\" \"\$MARKER\" 2>/dev/null || true")
+                appendLine("fi")
+                appendLine("for POLICY in /sys/devices/system/cpu/cpufreq/policy*; do")
+                appendLine("  [ -d \"\$POLICY\" ] || continue")
+                appendLine("  if ! (echo performance > \"\$POLICY/scaling_governor\" 2>/dev/null); then")
+                appendLine("    MAXF=\"\$(cat \"\$POLICY/scaling_max_freq\" 2>/dev/null || cat \"\$POLICY/cpuinfo_max_freq\" 2>/dev/null || true)\"")
+                appendLine("    if [ -n \"\$MAXF\" ]; then")
+                appendLine("      echo \"\$MAXF\" > \"\$POLICY/scaling_min_freq\" 2>/dev/null || true")
+                appendLine("    fi")
+                appendLine("  fi")
+                appendLine("done")
+            }.trimEnd()
+        }
+
+        /**
+         * Restores `scaling_governor` FIRST (falling back to `schedutil`) and THEN restores
+         * `scaling_min_freq` from [restoreMarkerPath], removing the marker file afterward.
+         */
+        fun buildGovernorRestoreScript(restoreMarkerPath: String): String {
+            val quotedMarker = quoteValidatedMarkerPath(restoreMarkerPath)
+            return buildString {
+                appendLine("MARKER=$quotedMarker")
+                appendLine("if [ -f \"\$MARKER\" ]; then")
+                appendLine("  while IFS='|' read -r POLICY GOV MINF; do")
+                appendLine("    [ -d \"\$POLICY\" ] || continue")
+                appendLine("    case \"\$POLICY\" in")
+                appendLine("      /sys/devices/system/cpu/cpufreq/policy*) ;;")
+                appendLine("      *) continue ;;")
+                appendLine("    esac")
+                appendLine("    if [ -n \"\$GOV\" ]; then")
+                appendLine("      echo \"\$GOV\" > \"\$POLICY/scaling_governor\" 2>/dev/null || echo schedutil > \"\$POLICY/scaling_governor\" 2>/dev/null || true")
+                appendLine("    else")
+                appendLine("      echo schedutil > \"\$POLICY/scaling_governor\" 2>/dev/null || true")
+                appendLine("    fi")
+                appendLine("    if [ -n \"\$MINF\" ]; then")
+                appendLine("      echo \"\$MINF\" > \"\$POLICY/scaling_min_freq\" 2>/dev/null || true")
+                appendLine("    fi")
+                appendLine("  done < \"\$MARKER\"")
+                appendLine("  rm -f \"\$MARKER\" 2>/dev/null || true")
+                appendLine("fi")
+            }.trimEnd()
+        }
     }
 
     // Internal detached scope for lifecycle-safe root revert (independent of Service lifecycle).
-    private val detachedRevertScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val revertExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ ->
+        // Swallow detached root cleanup errors.
+    }
+    private val detachedRevertScope = CoroutineScope(SupervisorJob() + ioDispatcher + revertExceptionHandler)
     private val stateLock = Any()
 
     private var previousInterruptionFilter: Int? = null
     private var appliedRootAppPid: Long? = null
+    private var governorLockedActive: Boolean = false
 
     suspend fun probeRootAccess(): Boolean {
         val result = rootCommandExecutor.execute("id", ROOT_PROBE_TIMEOUT_MS)
@@ -352,8 +464,8 @@ class HostPriorityController(
     /**
      * Activates configured Focus & Priority Mode actions for a running server process tree.
      *
-     * @param isSecondPass When `true`, skips DND and one-shot `am kill-all` background trimming
-     *   while re-applying renice/ionice/taskset to newly spawned BDS worker threads.
+     * @param isSecondPass When `true`, skips DND, one-shot `am kill-all` background trimming,
+     *   and governor locking while re-applying renice/ionice/taskset to newly spawned BDS workers.
      */
     suspend fun activate(
         config: FocusPriorityConfig,
@@ -398,6 +510,7 @@ class HostPriorityController(
         var rootBoostApplied = false
         var rootBigCoreMask: String? = null
         var rootTrimmedBg = false
+        var rootGovernorLocked = false
         var rootSkippedReason: String? = null
 
         if (config.rootPriorityBoostEnabled) {
@@ -429,6 +542,21 @@ class HostPriorityController(
                     rootBoostApplied = true
                     rootBigCoreMask = mask
                     rootTrimmedBg = shouldTrim
+
+                    val restoreFile = governorRestoreFile
+                    if (!isSecondPass &&
+                        config.rootPerformanceGovernorEnabled &&
+                        restoreFile != null
+                    ) {
+                        val govScript = buildGovernorLockScript(restoreFile.absolutePath)
+                        val govResult = rootCommandExecutor.execute(govScript, ROOT_BOOST_TIMEOUT_MS)
+                        if (govResult.exitCode == 0) {
+                            synchronized(stateLock) {
+                                governorLockedActive = true
+                            }
+                            rootGovernorLocked = true
+                        }
+                    }
                 } else {
                     val detail = DiagnosticsSanitizer.sanitize(
                         execResult.stderr.lineSequence().firstOrNull { it.isNotBlank() }
@@ -445,6 +573,7 @@ class HostPriorityController(
             rootBoostApplied = rootBoostApplied,
             rootBigCoreMask = rootBigCoreMask,
             rootTrimmedBackgroundApps = rootTrimmedBg,
+            rootGovernorLocked = rootGovernorLocked,
             rootSkippedReason = rootSkippedReason,
         )
 
@@ -460,16 +589,21 @@ class HostPriorityController(
 
     /**
      * Synchronously restores Auto-DND (only if this controller changed it) and dispatches any
-     * root `oom_score_adj` revert asynchronously on [detachedRevertScope] so service teardown
+     * root `oom_score_adj` revert and CPU governor restore (including recovering any leftover
+     * restore marker file) asynchronously on [detachedRevertScope] so service teardown
      * (`onDestroy()`) can never cancel the revert or block the main thread.
      */
     fun deactivate() {
-        val (prevFilter, rootPidToRevert) = synchronized(stateLock) {
-            val prev = previousInterruptionFilter
-            val pid = appliedRootAppPid
+        val prevFilter: Int?
+        val rootPidToRevert: Long?
+        val wasGovernorLocked: Boolean
+        synchronized(stateLock) {
+            prevFilter = previousInterruptionFilter
+            rootPidToRevert = appliedRootAppPid
+            wasGovernorLocked = governorLockedActive
             previousInterruptionFilter = null
             appliedRootAppPid = null
-            prev to pid
+            governorLockedActive = false
         }
 
         if (prevFilter != null) {
@@ -478,11 +612,20 @@ class HostPriorityController(
             }
         }
 
-        if (rootPidToRevert != null && CpuCoreMaskCalculator.isValidPid(rootPidToRevert)) {
-            val revertScript = buildRootRevertScript(rootPidToRevert)
+        val restoreMarker = governorRestoreFile
+        if (rootPidToRevert != null || wasGovernorLocked || restoreMarker != null) {
             detachedRevertScope.launch {
-                runCatching {
-                    rootCommandExecutor.execute(revertScript, ROOT_REVERT_TIMEOUT_MS)
+                if (rootPidToRevert != null && CpuCoreMaskCalculator.isValidPid(rootPidToRevert)) {
+                    val revertScript = buildRootRevertScript(rootPidToRevert)
+                    runCatching {
+                        rootCommandExecutor.execute(revertScript, ROOT_REVERT_TIMEOUT_MS)
+                    }
+                }
+                if (restoreMarker != null && (wasGovernorLocked || restoreMarker.isFile)) {
+                    val restoreScript = buildGovernorRestoreScript(restoreMarker.absolutePath)
+                    runCatching {
+                        rootCommandExecutor.execute(restoreScript, ROOT_REVERT_TIMEOUT_MS)
+                    }
                 }
             }
         }
@@ -499,6 +642,7 @@ class HostPriorityController(
             val extras = buildList {
                 if (outcome.rootBigCoreMask != null) add("mask=${outcome.rootBigCoreMask}")
                 if (outcome.rootTrimmedBackgroundApps) add("bg-trim")
+                if (outcome.rootGovernorLocked) add("gov=performance")
             }
             val detail = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
             parts += "Root priority boost applied$detail"

@@ -107,6 +107,7 @@ fun OsSurvivalScreen(
         onTestRootAccess = viewModel::testRootAccess,
         onToggleRootPinBigCores = viewModel::setRootPinBigCoresEnabled,
         onToggleRootTrimBackgroundApps = viewModel::setRootTrimBackgroundAppsEnabled,
+        onToggleRootPerformanceGovernor = viewModel::setRootPerformanceGovernorEnabled,
         onSelectScheduledBackupHours = viewModel::setScheduledHotBackupIntervalHours,
         onSelectAutoStopIdleMinutes = viewModel::setAutoStopIdleMinutes,
         onOpenSetupWizard = onOpenSetupWizard,
@@ -135,6 +136,7 @@ fun OsSurvivalContent(
     onTestRootAccess: () -> Unit = {},
     onToggleRootPinBigCores: (Boolean) -> Unit = {},
     onToggleRootTrimBackgroundApps: (Boolean) -> Unit = {},
+    onToggleRootPerformanceGovernor: (Boolean) -> Unit = {},
     onSelectScheduledBackupHours: (Int) -> Unit = {},
     onSelectAutoStopIdleMinutes: (Int) -> Unit = {},
     onOpenSetupWizard: () -> Unit = {},
@@ -596,10 +598,17 @@ fun OsSurvivalContent(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         HostTuningSwitchRow(
-                            title = "Big-Core Pinning",
-                            subtitle = "Pins Box64 and BDS threads to performance cores on heterogeneous big.LITTLE SoCs via taskset.",
+                            title = "Pin Big Cores",
+                            subtitle = "Pins server threads to performance cores on devices with 4+ big cores (automatically skipped on 2-big-core chips so chunk workers keep all cores).",
                             checked = state.rootPinBigCoresEnabled,
                             onCheckedChange = onToggleRootPinBigCores,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HostTuningSwitchRow(
+                            title = "Lock CPU Governor (performance)",
+                            subtitle = "Pins CPU clocks at max while hosting and restores prior governor on stop. Recommended with active cooling.",
+                            checked = state.rootPerformanceGovernorEnabled,
+                            onCheckedChange = onToggleRootPerformanceGovernor,
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         HostTuningSwitchRow(

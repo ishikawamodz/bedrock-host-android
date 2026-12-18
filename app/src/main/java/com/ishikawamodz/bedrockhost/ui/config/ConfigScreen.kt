@@ -99,6 +99,7 @@ fun ConfigScreen(
         onDismissVanillaSafePreview = viewModel::dismissVanillaSafePreview,
         onConfirmApplyVanillaSafe = viewModel::confirmApplyVanillaSafe,
         onRequestBox64Preset = viewModel::requestBox64Preset,
+        onSetRootChrootEnabled = viewModel::setRootChrootEnabled,
         onSetDynaCacheEnabled = viewModel::setDynaCacheEnabled,
         onSetDynarecPause = viewModel::setDynarecPause,
         onSetLink2SymlinkEnabled = viewModel::setLink2SymlinkEnabled,
@@ -130,6 +131,7 @@ fun ConfigScreenContent(
     onSetForceNoSeccomp: (Boolean) -> Unit,
     onClearDynaCache: () -> Unit,
     modifier: Modifier = Modifier,
+    onSetRootChrootEnabled: (Boolean) -> Unit = {},
     onStageGameplayPreset: (GameplayQuickPreset) -> Unit = {},
     filesContent: @Composable () -> Unit = {},
 ) {
@@ -180,6 +182,7 @@ fun ConfigScreenContent(
             ConfigSubSection.ENGINE_BOX64 -> EngineBox64Section(
                 state = state,
                 onRequestBox64Preset = onRequestBox64Preset,
+                onSetRootChrootEnabled = onSetRootChrootEnabled,
                 onSetDynaCacheEnabled = onSetDynaCacheEnabled,
                 onSetDynarecPause = onSetDynarecPause,
                 onSetLink2SymlinkEnabled = onSetLink2SymlinkEnabled,
@@ -540,7 +543,7 @@ fun VanillaSafeDiffSheetContent(
             color = BedrockColors.TextPrimary,
         )
         Text(
-            text = "Targeted for ${preview.cpuCores} host CPU cores. Preserves all unrelated properties and comments.",
+            text = "Targeted for ${preview.cpuCores} host CPU cores (${if (preview.isRootChroot) "Root Chroot" else "PRoot"}). Preserves all unrelated properties and comments.",
             style = MaterialTheme.typography.bodyMedium,
             color = BedrockColors.TextSecondary,
         )
@@ -620,6 +623,7 @@ fun VanillaSafeDiffSheetContent(
 private fun EngineBox64Section(
     state: ConfigUiState,
     onRequestBox64Preset: (Box64Preset) -> Unit,
+    onSetRootChrootEnabled: (Boolean) -> Unit,
     onSetDynaCacheEnabled: (Boolean) -> Unit,
     onSetDynarecPause: (Boolean) -> Unit,
     onSetLink2SymlinkEnabled: (Boolean) -> Unit,
@@ -634,6 +638,58 @@ private fun EngineBox64Section(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item(key = "execution-backend-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Execution Backend",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    StatusPill(
+                        text = state.activeBackendLabel,
+                        containerColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
+                            BedrockColors.OnlineContainer
+                        } else {
+                            BedrockColors.GraphiteElevated
+                        },
+                        borderColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
+                            BedrockColors.StatusOnline
+                        } else {
+                            BedrockColors.GraphiteBorder
+                        },
+                        textColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
+                            BedrockColors.StatusOnline
+                        } else {
+                            BedrockColors.TextSecondary
+                        },
+                    )
+                }
+                FlagSwitchRow(
+                    title = "Root Native Chroot (Zero PRoot)",
+                    subtitle = "Runs Box64 directly in an isolated mount namespace without PRoot syscall overhead. Auto-falls back to PRoot if root (su) is unavailable. Applies on next start.",
+                    checked = state.rootChrootEnabled,
+                    onCheckedChange = onSetRootChrootEnabled,
+                )
+                state.lastBackendFallbackReason?.let { fallbackReason ->
+                    ActionBanner(
+                        title = "PRoot Fallback Active",
+                        message = fallbackReason,
+                        containerColor = BedrockColors.GraphiteElevated,
+                        borderColor = BedrockColors.StatusWarning,
+                    )
+                }
+            }
+        }
+
         item(key = "box64-preset-card") {
             SectionCard {
                 Text(
@@ -687,11 +743,19 @@ private fun EngineBox64Section(
                                             containerColor = BedrockColors.CobaltMuted,
                                             borderColor = BedrockColors.CobaltAccent,
                                         )
+                                    } else if (preset == Box64Preset.PERFORMANCE) {
+                                        StatusPill(
+                                            text = "Opt-In",
+                                            containerColor = BedrockColors.GraphiteElevated,
+                                            borderColor = BedrockColors.CobaltAccent,
+                                        )
                                     }
                                 }
                                 val desc = when (preset) {
                                     Box64Preset.BALANCED ->
                                         "Fastest safe — STRONGMEM=2, SAFEFLAGS=2, WEAKBARRIER=1, DynaCache on"
+                                    Box64Preset.PERFORMANCE ->
+                                        "Faster chunks — BIGBLOCK=2, CALLRET=1, STRONGMEM=1 • Auto-recovers to Safe on crash"
                                     Box64Preset.SAFE ->
                                         "Strict fallback — DynaCache off, WEAKBARRIER=0, strict FP/flags"
                                 }
