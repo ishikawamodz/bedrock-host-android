@@ -466,6 +466,7 @@ class ProotRuntimeEngine(
             "PROOT_LOADER" to prootLoaderBinary.absolutePath,
             "HOME" to "/server",
             "TMPDIR" to "/tmp",
+            "XDG_CACHE_HOME" to "/box64_cache",
             "PATH" to "/usr/local/bin:/usr/bin:/bin",
             "BOX64_LD_LIBRARY_PATH" to "/server:/usr/lib/box64-x86_64-linux-gnu",
             "CURL_CA_BUNDLE" to "/etc/ssl/certs/ca-certificates.crt",

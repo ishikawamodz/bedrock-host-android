@@ -9,6 +9,7 @@ import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
 import com.ishikawamodz.bedrockhost.bds.PropertyLine
 import com.ishikawamodz.bedrockhost.bds.ServerPropertiesDocument
 import com.ishikawamodz.bedrockhost.bds.ServerPropertiesStore
+import com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.ServerInstance
 import com.ishikawamodz.bedrockhost.core.model.ServerState
@@ -46,6 +47,24 @@ enum class ConfigEditorMode(val label: String) {
     RAW("Raw"),
 }
 
+enum class ExecutionBackendBadge(val label: String) {
+    PROOT("PRoot"),
+    ROOT_ARMED("Root Armed"),
+    ROOT_CHROOT("Root Chroot"),
+    PROOT_FALLBACK("PRoot Fallback"),
+}
+
+fun resolveExecutionBackendBadge(
+    rootChrootEnabled: Boolean,
+    isRootChrootActive: Boolean,
+    lastFallbackReason: String?,
+): ExecutionBackendBadge = when {
+    rootChrootEnabled && !lastFallbackReason.isNullOrBlank() -> ExecutionBackendBadge.PROOT_FALLBACK
+    rootChrootEnabled && isRootChrootActive -> ExecutionBackendBadge.ROOT_CHROOT
+    rootChrootEnabled -> ExecutionBackendBadge.ROOT_ARMED
+    else -> ExecutionBackendBadge.PROOT
+}
+
 @Immutable
 data class VanillaSafeDiffPreviewState(
     val visible: Boolean = false,
@@ -70,7 +89,8 @@ data class ConfigUiState(
     val vanillaSafePreview: VanillaSafeDiffPreviewState = VanillaSafeDiffPreviewState(),
     val dynaCacheSizeBytes: Long = 0L,
     val rootChrootEnabled: Boolean = false,
-    val activeBackendLabel: String = "PRoot + Box64",
+    val activeBackendLabel: String = ExecutionBackendBadge.PROOT.label,
+    val backendBadge: ExecutionBackendBadge = ExecutionBackendBadge.PROOT,
     val isRootChrootActive: Boolean = false,
     val lastBackendFallbackReason: String? = null,
 )
@@ -132,12 +152,16 @@ class ConfigViewModel(
         } else {
             false
         }
-        val backendLabel = when {
-            runtime.isRunningOrStarting && rootChrootActive -> "Root Chroot"
-            runtime.isRunningOrStarting -> "PRoot + Box64"
-            storeSnap.rootChrootEnabled -> "Root Chroot"
-            else -> "PRoot + Box64"
+        val effectiveFallbackReason = if (storeSnap.rootChrootEnabled) {
+            adaptiveRuntimeEngine?.lastFallbackReason
+        } else {
+            null
         }
+        val badge = resolveExecutionBackendBadge(
+            rootChrootEnabled = storeSnap.rootChrootEnabled,
+            isRootChrootActive = rootChrootActive,
+            lastFallbackReason = effectiveFallbackReason,
+        )
         ConfigUiState(
             selectedServer = selected,
             serverSettings = settings,
@@ -153,9 +177,10 @@ class ConfigViewModel(
             vanillaSafePreview = if (isLoadedForSelected) local.vanillaSafePreview else VanillaSafeDiffPreviewState(),
             dynaCacheSizeBytes = local.dynaCacheSizeBytes,
             rootChrootEnabled = storeSnap.rootChrootEnabled,
-            activeBackendLabel = backendLabel,
+            activeBackendLabel = badge.label,
+            backendBadge = badge,
             isRootChrootActive = rootChrootActive,
-            lastBackendFallbackReason = adaptiveRuntimeEngine?.lastFallbackReason,
+            lastBackendFallbackReason = effectiveFallbackReason,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -449,8 +474,47 @@ class ConfigViewModel(
             serverRepository.updateServerInstance(serverId) {
                 it.copy(box64Preset = preset)
             }
-            messages.trySend("Box64 preset set to ${preset.displayName}")
+            val canWipe = !serverManager.runtimeState.value.isRunningOrStarting
+            if (canWipe) {
+                withContext(ioDispatcher) {
+                    serverManager.wipeBox64Cache()
+                }
+                val size = withContext(ioDispatcher) { computeDirSize(box64CacheDir) }
+                localState.update { it.copy(dynaCacheSizeBytes = size) }
+                messages.trySend("Box64 preset set to ${preset.displayName} (DynaCache cleared)")
+            } else {
+                messages.trySend("Box64 preset set to ${preset.displayName} (applies on restart)")
+            }
         }
+    }
+
+    fun updateCustomBox64Tuning(transform: (Box64CustomTuning) -> Box64CustomTuning) {
+        val server = uiState.value.selectedServer ?: return
+        viewModelScope.launch {
+            val previous = serverRepository.snapshot.first().settingsFor(server.id).customBox64Tuning
+            val updated = runCatching { transform(previous) }.getOrElse { err ->
+                messages.trySend(err.message ?: "Invalid DynaRec tuning value")
+                return@launch
+            }
+            if (updated == previous) return@launch
+            serverRepository.updateServerSettings(server.id) {
+                it.copy(customBox64Tuning = updated)
+            }
+            val jitChanged = previous.affectsDynaCache(updated)
+            val canWipe = !serverManager.runtimeState.value.isRunningOrStarting
+            if (jitChanged && canWipe) {
+                withContext(ioDispatcher) {
+                    serverManager.wipeBox64Cache()
+                }
+                val size = withContext(ioDispatcher) { computeDirSize(box64CacheDir) }
+                localState.update { it.copy(dynaCacheSizeBytes = size) }
+                messages.trySend("DynaRec tuning updated (DynaCache cleared)")
+            }
+        }
+    }
+
+    fun resetCustomBox64Tuning() {
+        updateCustomBox64Tuning { Box64CustomTuning() }
     }
 
     fun setRootChrootEnabled(enabled: Boolean) {

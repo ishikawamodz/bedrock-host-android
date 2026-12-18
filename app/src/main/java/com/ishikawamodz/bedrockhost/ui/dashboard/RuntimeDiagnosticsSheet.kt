@@ -141,6 +141,29 @@ fun RuntimeDiagnosticsContent(
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 DiagRow(
+                    label = "Execution Backend",
+                    value = if (diag.activeBackendId == "root-chroot-box64") {
+                        "Root Chroot"
+                    } else {
+                        "PRoot + Box64"
+                    },
+                )
+                diag.backendFallbackReason?.takeIf { it.isNotBlank() }?.let { fallback ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = BedrockColors.WarningContainer,
+                        border = BorderStroke(1.dp, BedrockColors.StatusWarning),
+                    ) {
+                        Text(
+                            text = fallback,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = BedrockColors.StatusWarning,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                DiagRow(
                     label = "PRoot Binaries",
                     value = "proot=${yesNo(diag.prootPresent)} • loader=${yesNo(diag.prootLoaderPresent)}",
                 )

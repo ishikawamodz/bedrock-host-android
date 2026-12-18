@@ -191,11 +191,14 @@ class ConfigAndPresetGateTest {
         assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
         assertEquals("Default", vm.uiState.value.selectedServer?.box64Preset?.displayName)
 
-        // Switching to PERFORMANCE commits immediately without dialog gate
+        // Switching to PERFORMANCE commits immediately AND clears DynaCache while stopped
+        assertTrue(staleCacheFile.exists())
         vm.requestBox64Preset(Box64Preset.PERFORMANCE)
         advanceUntilIdle()
         assertEquals(Box64Preset.PERFORMANCE, repo.snapshot.first().selectedServer?.box64Preset)
         assertEquals(Box64Preset.PERFORMANCE, vm.uiState.value.selectedServer?.box64Preset)
+        assertFalse("Switching presets while stopped must clear stale DynaCache", staleCacheFile.exists())
+        assertEquals(0L, vm.uiState.value.dynaCacheSizeBytes)
 
         // Switching to SAFE commits immediately without dialog gate
         vm.requestBox64Preset(Box64Preset.SAFE)
@@ -209,23 +212,101 @@ class ConfigAndPresetGateTest {
         assertEquals(Box64Preset.BALANCED, repo.snapshot.first().selectedServer?.box64Preset)
         assertEquals(Box64Preset.BALANCED, vm.uiState.value.selectedServer?.box64Preset)
 
-        // Toggling rootChrootEnabled persists and scales Vanilla-Safe max-threads to 6 on 8 cores
+        // Toggling rootChrootEnabled persists and updates badge to Root Armed
         assertFalse(vm.uiState.value.rootChrootEnabled)
+        assertEquals(ExecutionBackendBadge.PROOT, vm.uiState.value.backendBadge)
         vm.setRootChrootEnabled(true)
         advanceUntilIdle()
         assertTrue(vm.uiState.value.rootChrootEnabled)
         assertTrue(repo.snapshot.first().rootChrootEnabled)
+        assertEquals(ExecutionBackendBadge.ROOT_ARMED, vm.uiState.value.backendBadge)
 
-        // Manual Clear DynaCache removes cache files and resets byte counter
-        assertTrue(staleCacheFile.exists())
+        // Manual Clear DynaCache removes new cache files and resets byte counter
+        val newCacheFile = File(cacheDir, "block_02.bin").apply { writeText("cached2") }
+        assertTrue(newCacheFile.exists())
         vm.clearDynaCache()
         advanceUntilIdle()
-        assertFalse(staleCacheFile.exists())
+        assertFalse(newCacheFile.exists())
         assertEquals(0L, vm.uiState.value.dynaCacheSizeBytes)
 
         collectJob.cancel()
         manager.shutdown()
     }
+
+    @Test
+    fun `custom DynaRec tuning wipes DynaCache on JIT flag change but preserves cache on dynaCacheReadOnly toggle`() =
+        runTest {
+            val serversRoot = tempFolder.newFolder("servers-custom-tune")
+            val cacheDir = tempFolder.newFolder("box64_cache_custom_tune")
+            val repo = ServerRepository(
+                store = InMemoryHostStateStore(),
+                serversRootDir = serversRoot,
+                nowEpochMs = { 1_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            repo.ensureDefaultServerIfEmpty()
+            val manager = createFakeManager(cacheDir)
+            val vm = ConfigViewModel(
+                serverRepository = repo,
+                serverManager = manager,
+                box64CacheDir = cacheDir,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val collectJob = launch(testDispatcher) { vm.uiState.collect { } }
+            vm.loadForSelectedServer()
+            advanceUntilIdle()
+
+            // Enable custom tuning -> JIT flag changed -> wipes cache
+            val cache1 = File(cacheDir, "warm1.bin").apply { writeBytes(ByteArray(128)) }
+            vm.updateCustomBox64Tuning { it.copy(enabled = true, strongMem = 1) }
+            advanceUntilIdle()
+            assertFalse("Enabling custom JIT overrides must wipe DynaCache", cache1.exists())
+            assertTrue(vm.uiState.value.serverSettings.customBox64Tuning.enabled)
+            assertEquals(1, vm.uiState.value.serverSettings.customBox64Tuning.strongMem)
+
+            // Toggling dynaCacheReadOnly MUST NOT wipe /box64_cache!
+            val warmCache = File(cacheDir, "warm_ro.bin").apply { writeBytes(ByteArray(512)) }
+            vm.refreshDynaCacheSize()
+            advanceUntilIdle()
+            assertEquals(512L, vm.uiState.value.dynaCacheSizeBytes)
+
+            vm.updateCustomBox64Tuning { it.copy(dynaCacheReadOnly = true) }
+            advanceUntilIdle()
+            assertTrue("Toggling dynaCacheReadOnly must NEVER wipe /box64_cache", warmCache.exists())
+            assertTrue(vm.uiState.value.serverSettings.customBox64Tuning.dynaCacheReadOnly)
+            assertEquals(512L, vm.uiState.value.dynaCacheSizeBytes)
+
+            // Changing alignedAtomics -> JIT flag changed -> wipes cache
+            vm.updateCustomBox64Tuning { it.copy(alignedAtomics = true) }
+            advanceUntilIdle()
+            assertFalse("Changing alignedAtomics must wipe DynaCache", warmCache.exists())
+            assertEquals(0L, vm.uiState.value.dynaCacheSizeBytes)
+
+            // Badge resolution covers all 4 backend states
+            assertEquals(
+                ExecutionBackendBadge.PROOT,
+                resolveExecutionBackendBadge(rootChrootEnabled = false, isRootChrootActive = false, lastFallbackReason = null),
+            )
+            assertEquals(
+                ExecutionBackendBadge.PROOT,
+                resolveExecutionBackendBadge(rootChrootEnabled = false, isRootChrootActive = false, lastFallbackReason = "denied"),
+            )
+            assertEquals(
+                ExecutionBackendBadge.ROOT_ARMED,
+                resolveExecutionBackendBadge(rootChrootEnabled = true, isRootChrootActive = false, lastFallbackReason = null),
+            )
+            assertEquals(
+                ExecutionBackendBadge.ROOT_CHROOT,
+                resolveExecutionBackendBadge(rootChrootEnabled = true, isRootChrootActive = true, lastFallbackReason = null),
+            )
+            assertEquals(
+                ExecutionBackendBadge.PROOT_FALLBACK,
+                resolveExecutionBackendBadge(rootChrootEnabled = true, isRootChrootActive = false, lastFallbackReason = "Root denied"),
+            )
+
+            collectJob.cancel()
+            manager.shutdown()
+        }
 
     @Test
     fun `saveProperties refuses to overwrite newly selected server when loadedForServerId does not match`() = runTest {

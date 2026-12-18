@@ -115,6 +115,11 @@ class ServerManager(
             },
             dynarecPause = options.dynarecPause,
             presetOverride = effectivePresetOverride,
+            customTuning = if (effectivePresetOverride == Box64Preset.SAFE) {
+                null
+            } else {
+                options.customTuning
+            },
         )
 
         if (adapter is BedrockVanillaAdapter) {
@@ -296,7 +301,14 @@ class ServerManager(
                             return@collect
                         }
                         _runtimeState.update { it.copy(serverState = engineState) }
-                        handleAbnormalExit(serverId, engineState.exitCode ?: 1)
+                        handleAbnormalExit(
+                            serverId = serverId,
+                            exitCode = engineState.exitCode ?: 1,
+                            crashReporterDetected = engineState.reason.contains(
+                                "CrashReporter",
+                                ignoreCase = true,
+                            ),
+                        )
                     }
                     ServerState.Stopped -> {
                         if (!sawActiveState) {
@@ -352,11 +364,19 @@ class ServerManager(
         observerJobs = listOf(stateJob, logsJob, signalsJob)
     }
 
-    private fun handleAbnormalExit(serverId: String, exitCode: Int) {
+    private fun handleAbnormalExit(
+        serverId: String,
+        exitCode: Int,
+        crashReporterDetected: Boolean = false,
+    ) {
         if (handledExitForRun) return
         handledExitForRun = true
         val decision = try {
-            watchdog.onProcessExited(exitCode, userRequestedStop = stopRequestedForCurrentRun)
+            watchdog.onProcessExited(
+                exitCode = exitCode,
+                userRequestedStop = stopRequestedForCurrentRun,
+                crashReporterDetected = crashReporterDetected,
+            )
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             null

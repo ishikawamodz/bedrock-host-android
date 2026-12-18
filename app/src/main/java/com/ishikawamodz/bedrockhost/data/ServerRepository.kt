@@ -116,6 +116,8 @@ data class ServerSettings(
     val lastKnownLanIpv4: String? = null,
     val scheduledHotBackupIntervalHours: Int = 0,
     val autoStopIdleMinutes: Int = 0,
+    val customBox64Tuning: com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning =
+        com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(),
 )
 
 @Serializable

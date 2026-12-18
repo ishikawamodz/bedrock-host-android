@@ -95,7 +95,11 @@ class CrashWatchdog(
     private val crashTimestamps = ArrayDeque<Long>()
     private var sigsegvRetryPrompted = false
 
-    fun onProcessExited(exitCode: Int, userRequestedStop: Boolean): WatchdogDecision? = synchronized(lock) {
+    fun onProcessExited(
+        exitCode: Int,
+        userRequestedStop: Boolean,
+        crashReporterDetected: Boolean = false,
+    ): WatchdogDecision? = synchronized(lock) {
         if (userRequestedStop || exitCode == 0) {
             crashTimestamps.clear()
             sigsegvRetryPrompted = false
@@ -117,8 +121,9 @@ class CrashWatchdog(
             )
         }
 
-        return when (exitCode) {
-            EXIT_SIGKILL -> {
+        val isDynarecCrash = exitCode == EXIT_SIGSEGV || (exitCode == 1 && crashReporterDetected)
+        return when {
+            exitCode == EXIT_SIGKILL -> {
                 val hint = exitReasonReader.readLatestExitHint()
                 val cause = classifySigkill(hint)
                 val guidance = when (cause) {
@@ -136,7 +141,7 @@ class CrashWatchdog(
                 )
             }
 
-            EXIT_SIGSEGV -> {
+            isDynarecCrash -> {
                 if (!sigsegvRetryPrompted) {
                     sigsegvRetryPrompted = true
                     WatchdogDecision.RecoverSigsegv(
@@ -147,10 +152,15 @@ class CrashWatchdog(
                         autoPromptRetry = true,
                     )
                 } else {
+                    val detail = if (exitCode == EXIT_SIGSEGV) {
+                        "Repeated SIGSEGV (exit 139)"
+                    } else {
+                        "Repeated BDS CrashReporter crash (exit $exitCode)"
+                    }
                     WatchdogDecision.Halt(
                         exitCode = exitCode,
                         crashCountInWindow = count,
-                        reason = "Repeated SIGSEGV (exit 139) even after SAFE recovery; halting auto-retry.",
+                        reason = "$detail even after SAFE recovery; halting auto-retry.",
                     )
                 }
             }

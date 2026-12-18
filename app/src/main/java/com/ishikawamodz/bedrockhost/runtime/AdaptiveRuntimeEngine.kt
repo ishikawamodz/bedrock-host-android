@@ -73,6 +73,9 @@ class AdaptiveRuntimeEngine(
     }
 
     override suspend fun probeDiagnostics(): RuntimeDiagnostics {
-        return prootEngine.probeDiagnostics()
+        return prootEngine.probeDiagnostics().copy(
+            activeBackendId = lastLaunchBackendId,
+            backendFallbackReason = lastFallbackReason,
+        )
     }
 }

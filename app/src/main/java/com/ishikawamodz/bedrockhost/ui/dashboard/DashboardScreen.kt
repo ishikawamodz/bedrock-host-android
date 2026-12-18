@@ -270,15 +270,22 @@ fun DashboardContent(
                         primaryActionLabel = "Reset Watchdog",
                         onPrimaryAction = onClearWatchdogHalt,
                     )
-                    is WatchdogDecision.RecoverSigsegv -> ActionBanner(
-                        title = "SIGSEGV (Exit 139) Detected",
-                        message = "Box64 DynaCache was wiped and SAFE preset is armed for one recovery launch.",
-                        containerColor = BedrockColors.WarningContainer,
-                        borderColor = BedrockColors.StatusWarning,
-                        primaryActionLabel = "Retry in SAFE Mode",
-                        onPrimaryAction = onRetrySigsegvSafe,
-                        onDismiss = onDismissRecovery,
-                    )
+                    is WatchdogDecision.RecoverSigsegv -> {
+                        val failedCode = (state.runtimeState.serverState as? ServerState.Failed)?.exitCode
+                        ActionBanner(
+                            title = if (failedCode == 1) {
+                                "BDS CrashReporter Exit Detected"
+                            } else {
+                                "SIGSEGV (Exit 139) Detected"
+                            },
+                            message = "Box64 DynaCache was wiped and SAFE preset is armed for one recovery launch.",
+                            containerColor = BedrockColors.WarningContainer,
+                            borderColor = BedrockColors.StatusWarning,
+                            primaryActionLabel = "Retry in SAFE Mode",
+                            onPrimaryAction = onRetrySigsegvSafe,
+                            onDismiss = onDismissRecovery,
+                        )
+                    }
                     is WatchdogDecision.NotifySigkill -> ActionBanner(
                         title = "Server Killed (Exit 137)",
                         message = recovery.guidance,
@@ -366,7 +373,7 @@ fun DashboardContent(
                         ServerState.Starting -> {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             Text(
-                                text = "Starting PRoot + Box64 + bedrock_server…",
+                                text = "Starting Box64 + bedrock_server…",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -562,7 +569,11 @@ private fun LiveMetadataStrip(
     val degradedSeccomp = (state.diagnostics?.isDegradedNoSeccomp == true) ||
         state.persistedSelfCheckDegradedNoSeccomp ||
         state.serverSettings.forceNoSeccomp
-    val seccompLabel = if (degradedSeccomp) "Fallback" else "ON"
+    val engineMetadataLine = formatDashboardEngineMetadata(
+        presetDisplayName = presetName,
+        isRootChrootActive = state.isRootChrootActive,
+        degradedNoSeccomp = degradedSeccomp,
+    )
     val portText = ":${selected?.ipv4Port ?: 19132}"
 
     Surface(
@@ -595,7 +606,7 @@ private fun LiveMetadataStrip(
                 )
             }
             Text(
-                text = "Engine Box64 v0.4.4 • $presetName • Seccomp $seccompLabel",
+                text = engineMetadataLine,
                 style = BedrockNumericStyles.labelNumeric,
                 color = BedrockColors.TextSecondary,
                 maxLines = 1,
@@ -605,6 +616,10 @@ private fun LiveMetadataStrip(
     }
 }
 
+private val EMPTY_TIMESTAMP_BDS_LINE_REGEX = Regex(
+    """^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}:\d{3}\s+[A-Z]+\]$""",
+)
+
 fun filterMeaningfulMiniLogLines(
     lines: List<ConsoleLine>,
     maxLines: Int = 3,
@@ -612,9 +627,11 @@ fun filterMeaningfulMiniLogLines(
     if (lines.isEmpty() || maxLines <= 0) return emptyList()
     val meaningful = lines.filter { line ->
         val trimmed = line.text.trim()
-        trimmed.isNotEmpty() && !trimmed.all { ch ->
-            ch == '#' || ch == '=' || ch == '-' || ch == '*' || ch == '_' || ch == ' '
-        }
+        trimmed.isNotEmpty() &&
+            !EMPTY_TIMESTAMP_BDS_LINE_REGEX.matches(trimmed) &&
+            !trimmed.all { ch ->
+                ch == '#' || ch == '=' || ch == '-' || ch == '*' || ch == '_' || ch == ' '
+            }
     }
     return if (meaningful.isNotEmpty()) {
         meaningful.takeLast(maxLines)

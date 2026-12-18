@@ -607,6 +607,7 @@ fun HostRootScreen(
             networkDiagnosticsManager = appContainer.networkDiagnosticsManager,
             playitTunnelManager = appContainer.playitTunnelManager,
             telemetrySource = appContainer.visibilityGatedTelemetrySource,
+            adaptiveRuntimeEngine = appContainer.adaptiveRuntimeEngine,
         ),
     )
     val consolePlayersViewModel: ConsolePlayersViewModel = viewModel(

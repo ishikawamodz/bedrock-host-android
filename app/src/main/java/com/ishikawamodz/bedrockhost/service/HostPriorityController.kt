@@ -542,21 +542,6 @@ class HostPriorityController(
                     rootBoostApplied = true
                     rootBigCoreMask = mask
                     rootTrimmedBg = shouldTrim
-
-                    val restoreFile = governorRestoreFile
-                    if (!isSecondPass &&
-                        config.rootPerformanceGovernorEnabled &&
-                        restoreFile != null
-                    ) {
-                        val govScript = buildGovernorLockScript(restoreFile.absolutePath)
-                        val govResult = rootCommandExecutor.execute(govScript, ROOT_BOOST_TIMEOUT_MS)
-                        if (govResult.exitCode == 0) {
-                            synchronized(stateLock) {
-                                governorLockedActive = true
-                            }
-                            rootGovernorLocked = true
-                        }
-                    }
                 } else {
                     val detail = DiagnosticsSanitizer.sanitize(
                         execResult.stderr.lineSequence().firstOrNull { it.isNotBlank() }
@@ -564,6 +549,27 @@ class HostPriorityController(
                     )
                     rootSkippedReason = "Root denied/unavailable ($detail)"
                 }
+            }
+        }
+
+        val restoreFile = governorRestoreFile
+        if (!isSecondPass &&
+            config.rootPerformanceGovernorEnabled &&
+            restoreFile != null
+        ) {
+            val govScript = buildGovernorLockScript(restoreFile.absolutePath)
+            val govResult = rootCommandExecutor.execute(govScript, ROOT_BOOST_TIMEOUT_MS)
+            if (govResult.exitCode == 0) {
+                synchronized(stateLock) {
+                    governorLockedActive = true
+                }
+                rootGovernorLocked = true
+            } else if (rootSkippedReason == null) {
+                val detail = DiagnosticsSanitizer.sanitize(
+                    govResult.stderr.lineSequence().firstOrNull { it.isNotBlank() }
+                        ?: "exit ${govResult.exitCode}",
+                )
+                rootSkippedReason = "Governor lock failed ($detail)"
             }
         }
 
@@ -646,8 +652,13 @@ class HostPriorityController(
             }
             val detail = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
             parts += "Root priority boost applied$detail"
-        } else if (outcome.rootSkippedReason != null) {
-            parts += outcome.rootSkippedReason
+        } else {
+            if (outcome.rootGovernorLocked) {
+                parts += "CPU governor locked (gov=performance)"
+            }
+            if (outcome.rootSkippedReason != null) {
+                parts += outcome.rootSkippedReason
+            }
         }
         if (parts.isEmpty()) return null
         return DiagnosticsSanitizer.sanitize("[Host] Focus & Priority: ${parts.joinToString(" • ")}")

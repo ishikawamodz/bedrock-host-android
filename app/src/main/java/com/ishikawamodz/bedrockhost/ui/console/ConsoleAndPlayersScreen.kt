@@ -259,13 +259,13 @@ fun ConsoleTabContent(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilterChip(
@@ -284,51 +284,63 @@ fun ConsoleTabContent(
                     onClick = onToggleAutoScroll,
                     label = {
                         Text(
-                            text = "Auto-scroll",
+                            text = "Follow",
                             maxLines = 1,
                             softWrap = false,
                         )
                     },
                 )
             }
-            IconButton(
-                onClick = {
-                    if (searchExpanded && state.searchQuery.isEmpty()) {
-                        searchExpanded = false
-                    } else if (searchExpanded) {
-                        onSearchQueryChange("")
-                        searchExpanded = false
-                    } else {
-                        searchExpanded = true
-                    }
-                },
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = if (searchExpanded) BedrockIcons.Close else BedrockIcons.Search,
-                    contentDescription = if (searchExpanded) "Close log search" else "Search logs",
-                    tint = if (searchExpanded || state.searchQuery.isNotEmpty()) {
-                        BedrockColors.CobaltAccent
-                    } else {
-                        BedrockColors.TextSecondary
+                IconButton(
+                    onClick = {
+                        if (searchExpanded && state.searchQuery.isEmpty()) {
+                            searchExpanded = false
+                        } else if (searchExpanded) {
+                            onSearchQueryChange("")
+                            searchExpanded = false
+                        } else {
+                            searchExpanded = true
+                        }
                     },
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            IconButton(onClick = { showExportLogsDialog = true }) {
-                Icon(
-                    imageVector = BedrockIcons.Share,
-                    contentDescription = "Share or export sanitized logs",
-                    tint = BedrockColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            IconButton(onClick = onClearView) {
-                Icon(
-                    imageVector = BedrockIcons.Delete,
-                    contentDescription = "Clear console view",
-                    tint = BedrockColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        imageVector = if (searchExpanded) BedrockIcons.Close else BedrockIcons.Search,
+                        contentDescription = if (searchExpanded) "Close log search" else "Search logs",
+                        tint = if (searchExpanded || state.searchQuery.isNotEmpty()) {
+                            BedrockColors.CobaltAccent
+                        } else {
+                            BedrockColors.TextSecondary
+                        },
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    onClick = { showExportLogsDialog = true },
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        imageVector = BedrockIcons.Share,
+                        contentDescription = "Share or export sanitized logs",
+                        tint = BedrockColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    onClick = onClearView,
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        imageVector = BedrockIcons.Delete,
+                        contentDescription = "Clear console view",
+                        tint = BedrockColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
 

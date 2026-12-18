@@ -110,9 +110,12 @@ class RootChrootRuntimeEngineTest {
         assertTrue(inner.contains("mount -o rprivate rootfs / 2>/dev/null"))
         assertTrue(inner.contains("Failed to isolate mount namespace"))
 
-        // Isolated private tmpfs /dev (NEVER bind full host /dev), minimal devices, devpts, dev/shm
+        // Isolated private tmpfs /dev (NEVER bind full host /dev), mknod + bind fallback, devpts, dev/shm
         assertTrue(inner.contains("mount -t tmpfs -o rw,nosuid,noexec,mode=0755 tmpfs \"\$ROOTFS/dev\""))
-        assertTrue(inner.contains("for DEV_NODE in null zero urandom random; do"))
+        assertTrue(inner.contains("mknod -m 0666 \"\$ROOTFS/dev/null\" c 1 3 2>/dev/null || { : > \"\$ROOTFS/dev/null\" && mount --bind /dev/null \"\$ROOTFS/dev/null\"; }"))
+        assertTrue(inner.contains("mknod -m 0666 \"\$ROOTFS/dev/zero\" c 1 5 2>/dev/null || { : > \"\$ROOTFS/dev/zero\" && mount --bind /dev/zero \"\$ROOTFS/dev/zero\"; }"))
+        assertTrue(inner.contains("mknod -m 0666 \"\$ROOTFS/dev/random\" c 1 8 2>/dev/null || { : > \"\$ROOTFS/dev/random\" && mount --bind /dev/random \"\$ROOTFS/dev/random\"; }"))
+        assertTrue(inner.contains("mknod -m 0666 \"\$ROOTFS/dev/urandom\" c 1 9 2>/dev/null || { : > \"\$ROOTFS/dev/urandom\" && mount --bind /dev/urandom \"\$ROOTFS/dev/urandom\"; }"))
         assertTrue(inner.contains("ln -sf /proc/self/fd \"\$ROOTFS/dev/fd\""))
         assertTrue(inner.contains("mount -t devpts"))
         assertTrue(inner.contains("mount -t tmpfs -o rw,nosuid,nodev,mode=1777 tmpfs \"\$ROOTFS/dev/shm\""))
@@ -129,7 +132,7 @@ class RootChrootRuntimeEngineTest {
         assertTrue(inner.contains("'/usr/local/bin/box64'"))
         assertTrue(inner.contains("'/server/bedrock_server'"))
 
-        // Sanitized guest env: zero LD_LIBRARY_PATH, LD_PRELOAD, PROOT_*, ANDROID_*
+        // Sanitized guest env: zero LD_LIBRARY_PATH, LD_PRELOAD, PROOT_*, ANDROID_*; XDG_CACHE_HOME set
         val guestEnv = engine.buildSanitizedGuestEnvironment(spec.environment)
         assertFalse(guestEnv.containsKey("LD_LIBRARY_PATH"))
         assertFalse(guestEnv.containsKey("LD_PRELOAD"))
@@ -137,13 +140,17 @@ class RootChrootRuntimeEngineTest {
         assertFalse(guestEnv.contains("PROOT_TMP_DIR"))
         assertFalse(guestEnv.containsKey("ANDROID_ROOT"))
         assertFalse(guestEnv.containsKey("ANDROID_DATA"))
+        assertEquals("/box64_cache", guestEnv["XDG_CACHE_HOME"])
         assertEquals("/server:/usr/lib/box64-x86_64-linux-gnu", guestEnv["BOX64_LD_LIBRARY_PATH"])
-        assertEquals("2", guestEnv["BOX64_DYNAREC_BIGBLOCK"])
-        assertEquals("1", guestEnv["BOX64_DYNAREC_CALLRET"])
+        assertEquals("0", guestEnv["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("0", guestEnv["BOX64_DYNAREC_CALLRET"])
+        assertEquals("256", guestEnv["BOX64_DYNAREC_FORWARD"])
+        assertEquals("1", guestEnv["BOX64_DYNAREC_STRONGMEM"])
         assertFalse(inner.contains("'LD_LIBRARY_PATH="))
         assertFalse(inner.contains("'LD_PRELOAD="))
         assertFalse(inner.contains("'PROOT_NO_SECCOMP="))
         assertFalse(inner.contains("'ANDROID_ROOT="))
+        assertTrue(inner.contains("'XDG_CACHE_HOME=/box64_cache'"))
         assertTrue(inner.contains("'BOX64_LD_LIBRARY_PATH=/server:/usr/lib/box64-x86_64-linux-gnu'"))
 
         // POSIX single-quote escaping preserves spaces and single quotes safely
@@ -273,6 +280,17 @@ class RootChrootRuntimeEngineTest {
             }
             assertTrue("SELinux relabel must execute before exitCode completes", capturedRelabelBeforeComplete)
 
+            // Calling destroy() / destroyForcibly() AFTER exitDeferred completes must NOT dispatch new root kills
+            val scriptsBeforePostExitDestroy = synchronized(rootScripts) { rootScripts.size }
+            handle.destroy()
+            handle.destroyForcibly()
+            Thread.sleep(40)
+            assertEquals(
+                "Post-exit destroy must not issue root kills",
+                scriptsBeforePostExitDestroy,
+                synchronized(rootScripts) { rootScripts.size },
+            )
+
             // Output stream drained cleanly despite abrupt IOException
             val lines = handle.outputLines.toList()
             assertTrue(lines.any { it.contains("Server started.") })
@@ -301,7 +319,141 @@ class RootChrootRuntimeEngineTest {
         }
 
     @Test
-    fun `AdaptiveRuntimeEngine launches RootChroot when root succeeds and falls back to PRoot when root denied`() =
+    fun `launch captures delayed real PID asynchronously and executeOneshot dispatches root kill on timeout`() =
+        runTest {
+            val rootScripts = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val releaseExit = CountDownLatch(1)
+            val filesDir = tempFolder.newFolder("files-delayed")
+            val cacheDir = tempFolder.newFolder("cache-delayed")
+            val nativeDir = tempFolder.newFolder("native-delayed")
+            File(nativeDir, "libproot.so").writeText("proot")
+            File(nativeDir, "libproot_loader.so").writeText("loader")
+            val serverDir = File(filesDir, "servers/s1").apply { mkdirs() }
+            var observedPidFile: File? = null
+
+            val engine = RootChrootRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                prootEngine = ProotRuntimeEngine(
+                    filesDir = filesDir,
+                    cacheDir = cacheDir,
+                    nativeLibraryDir = nativeDir,
+                    posixOps = JvmPosixOps(uid = 10442),
+                    ioDispatcher = Dispatchers.Unconfined,
+                ),
+                posixOps = JvmPosixOps(uid = 10442),
+                processExecutor = ProcessExecutor { _, _, _ ->
+                    observedPidFile = File(cacheDir, "chroot_run").listFiles().orEmpty().singleOrNull()
+                    object : ManagedChildProcess {
+                        override val pid: Long = 3001L
+                        override val stdoutStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override val stderrStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override val stdinStream: OutputStream = ByteArrayOutputStream()
+                        override fun waitForExit(): Int {
+                            releaseExit.await(5, TimeUnit.SECONDS)
+                            return 0
+                        }
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() {
+                            releaseExit.countDown()
+                        }
+                    }
+                },
+                rootCommandExecutor = RootCommandExecutor { script, _ ->
+                    rootScripts += script
+                    RootCommandResult(0, "", "")
+                },
+                pidPollTimeoutMs = 20L,
+                pidPollIntervalMs = 5L,
+                asyncPidPollTimeoutMs = 2_000L,
+                oneshotTimeoutMs = 60L,
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            // 1. Delayed PID write after initial poll window -> dynamically updates handle.pid
+            val handle = engine.launch(
+                RuntimeLaunchSpec(
+                    command = listOf("/usr/local/bin/box64", "/server/bedrock_server"),
+                    workingDirectory = "/server",
+                    bindMounts = mapOf(serverDir.absolutePath to "/server"),
+                ),
+            )
+            assertEquals(3001L, handle.pid)
+            assertNotNull(observedPidFile)
+            observedPidFile!!.writeText("88991\n", StandardCharsets.UTF_8)
+
+            var updated = false
+            for (i in 0..80) {
+                if (handle.pid == 88991L) {
+                    updated = true
+                    break
+                }
+                Thread.sleep(10)
+            }
+            assertTrue("Async PID poller must update handle.pid dynamically", updated)
+            handle.destroyForcibly()
+            assertEquals(0, handle.exitCode.await())
+
+            // 2. executeOneshot timeout reads PID file and dispatches safe root kill -KILL
+            val oneshotRelease = CountDownLatch(1)
+            val oneshotRootKills = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val oneshotEngine = RootChrootRuntimeEngine(
+                filesDir = filesDir,
+                cacheDir = cacheDir,
+                prootEngine = ProotRuntimeEngine(
+                    filesDir = filesDir,
+                    cacheDir = cacheDir,
+                    nativeLibraryDir = nativeDir,
+                    posixOps = JvmPosixOps(uid = 10442),
+                    ioDispatcher = Dispatchers.Unconfined,
+                ),
+                posixOps = JvmPosixOps(uid = 10442),
+                processExecutor = ProcessExecutor { _, _, _ ->
+                    val pf = File(cacheDir, "chroot_run").listFiles().orEmpty().lastOrNull()
+                    pf?.writeText("66442\n", StandardCharsets.UTF_8)
+                    object : ManagedChildProcess {
+                        override val pid: Long = 4001L
+                        override val stdoutStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override val stderrStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override val stdinStream: OutputStream = ByteArrayOutputStream()
+                        override fun waitForExit(): Int {
+                            oneshotRelease.await(5, TimeUnit.SECONDS)
+                            return 137
+                        }
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() {
+                            oneshotRelease.countDown()
+                        }
+                    }
+                },
+                rootCommandExecutor = RootCommandExecutor { script, _ ->
+                    oneshotRootKills += script
+                    RootCommandResult(0, "", "")
+                },
+                oneshotTimeoutMs = 60L,
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            val res = oneshotEngine.executeOneshot(
+                RuntimeLaunchSpec(
+                    command = listOf("/usr/local/bin/box64", "--version"),
+                    workingDirectory = "/server",
+                ),
+            )
+            assertEquals(124, res.exitCode)
+            var killDispatched = false
+            for (i in 0..40) {
+                if (synchronized(oneshotRootKills) { oneshotRootKills.any { it.contains("kill -KILL 66442") } }) {
+                    killDispatched = true
+                    break
+                }
+                Thread.sleep(10)
+            }
+            assertTrue("executeOneshot timeout must dispatch safe root kill for real PID", killDispatched)
+        }
+
+    @Test
+    fun `AdaptiveRuntimeEngine launches RootChroot when root succeeds, falls back to PRoot when denied, and reports backend in probeDiagnostics`() =
         runTest {
             var prootLaunchCount = 0
             var chrootLaunchCount = 0
@@ -361,6 +513,9 @@ class RootChrootRuntimeEngineTest {
             assertEquals(ProotRuntimeEngine.ENGINE_ID, adaptive.lastLaunchBackendId)
             assertFalse(adaptive.isRootChrootActive)
             assertNull(adaptive.lastFallbackReason)
+            val d1 = adaptive.probeDiagnostics()
+            assertEquals(ProotRuntimeEngine.ENGINE_ID, d1.activeBackendId)
+            assertNull(d1.backendFallbackReason)
 
             // 2. Opt-in enabled + root available -> RootChroot launches
             adaptive.preferRootChroot = true
@@ -372,6 +527,10 @@ class RootChrootRuntimeEngineTest {
             assertEquals(RootChrootRuntimeEngine.ENGINE_ID, adaptive.lastLaunchBackendId)
             assertTrue(adaptive.isRootChrootActive)
             assertNull(adaptive.lastFallbackReason)
+            val d2 = adaptive.probeDiagnostics()
+            assertEquals(RootChrootRuntimeEngine.ENGINE_ID, d2.activeBackendId)
+            assertNull(d2.backendFallbackReason)
+            assertTrue(d2.buildSanitizedDiagnosticsReport().contains("Backend: root-chroot-box64"))
 
             // 3. Opt-in enabled + temp root cleared/denied -> automatic fallback to PRoot
             allowRoot = false
@@ -383,5 +542,9 @@ class RootChrootRuntimeEngineTest {
             assertEquals(ProotRuntimeEngine.ENGINE_ID, adaptive.lastLaunchBackendId)
             assertFalse(adaptive.isRootChrootActive)
             assertNotNull(adaptive.lastFallbackReason)
+            val d3 = adaptive.probeDiagnostics()
+            assertEquals(ProotRuntimeEngine.ENGINE_ID, d3.activeBackendId)
+            assertNotNull(d3.backendFallbackReason)
+            assertTrue(d3.buildSanitizedDiagnosticsReport().contains("Backend fallback:"))
         }
 }

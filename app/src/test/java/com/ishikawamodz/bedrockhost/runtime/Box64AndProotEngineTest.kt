@@ -90,9 +90,9 @@ class Box64AndProotEngineTest {
         assertEquals(
             mapOf(
                 "BOX64_DYNAREC" to "1",
-                "BOX64_DYNAREC_BIGBLOCK" to "2",
-                "BOX64_DYNAREC_CALLRET" to "1",
-                "BOX64_DYNAREC_FORWARD" to "512",
+                "BOX64_DYNAREC_BIGBLOCK" to "0",
+                "BOX64_DYNAREC_CALLRET" to "0",
+                "BOX64_DYNAREC_FORWARD" to "256",
                 "BOX64_DYNAREC_STRONGMEM" to "1",
                 "BOX64_DYNAREC_SAFEFLAGS" to "1",
                 "BOX64_DYNAREC_WEAKBARRIER" to "1",
@@ -107,6 +107,9 @@ class Box64AndProotEngineTest {
             ),
             performance,
         )
+        assertFalse("Must never set BOX64_DYNAREC_WAIT", performance.containsKey("BOX64_DYNAREC_WAIT"))
+        assertFalse("Must never set BOX64_DYNAREC_WAIT", balanced.containsKey("BOX64_DYNAREC_WAIT"))
+
         val perfNoCachePaused = Box64Preset.PERFORMANCE.toEnvMap(
             dynaCacheEnabled = false,
             dynarecPause = true,
@@ -143,6 +146,74 @@ class Box64AndProotEngineTest {
         assertEquals("0", noCache["BOX64_DYNACACHE"])
         assertFalse(noCache.containsKey("BOX64_DYNACACHE_LIMIT"))
         assertFalse(noCache.containsKey("BOX64_DYNACACHE_FOLDER"))
+    }
+
+    @Test
+    fun `Box64CustomTuning validates allowlists, applies read-only DynaCache and aligned atomics, and SAFE always ignores it`() {
+        // Reject out-of-allowlist values
+        assertThrows(IllegalArgumentException::class.java) {
+            com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(strongMem = 4)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(bigBlock = 3)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(callRet = 3)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(safeFlags = -1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(forward = 64)
+        }
+
+        val custom = com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(
+            enabled = true,
+            strongMem = 1,
+            bigBlock = 1,
+            callRet = 2,
+            safeFlags = 0,
+            forward = 512,
+            alignedAtomics = true,
+            dynaCacheReadOnly = true,
+        )
+
+        // Disabled tuning does not override preset
+        val disabledEnv = Box64Preset.BALANCED.toEnvMap(customTuning = custom.copy(enabled = false))
+        assertEquals(Box64Preset.BALANCED.toEnvMap(), disabledEnv)
+
+        // Enabled tuning applies overrides + ALIGNED_ATOMICS=1 + DYNACACHE=2
+        val tunedEnv = Box64Preset.BALANCED.toEnvMap(dynaCacheEnabled = true, customTuning = custom)
+        assertEquals("1", tunedEnv["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("1", tunedEnv["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("2", tunedEnv["BOX64_DYNAREC_CALLRET"])
+        assertEquals("0", tunedEnv["BOX64_DYNAREC_SAFEFLAGS"])
+        assertEquals("512", tunedEnv["BOX64_DYNAREC_FORWARD"])
+        assertEquals("1", tunedEnv["BOX64_DYNAREC_ALIGNED_ATOMICS"])
+        assertEquals("2", tunedEnv["BOX64_DYNACACHE"])
+        assertEquals("/box64_cache", tunedEnv["BOX64_DYNACACHE_FOLDER"])
+        assertFalse(tunedEnv.containsKey("BOX64_DYNAREC_WAIT"))
+
+        // dynaCacheEnabled=false overrides dynaCacheReadOnly to 0
+        val tunedNoCache = Box64Preset.PERFORMANCE.toEnvMap(dynaCacheEnabled = false, customTuning = custom)
+        assertEquals("0", tunedNoCache["BOX64_DYNACACHE"])
+        assertFalse(tunedNoCache.containsKey("BOX64_DYNACACHE_FOLDER"))
+
+        // Recovery Safety Invariant: SAFE ALWAYS ignores customTuning
+        val safeWithCustom = Box64Preset.SAFE.toEnvMap(dynaCacheEnabled = true, customTuning = custom)
+        assertEquals(Box64Preset.SAFE.toEnvMap(dynaCacheEnabled = true), safeWithCustom)
+        assertFalse(safeWithCustom.containsKey("BOX64_DYNAREC_ALIGNED_ATOMICS"))
+        assertEquals("0", safeWithCustom["BOX64_DYNACACHE"])
+        assertEquals("2", safeWithCustom["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("0", safeWithCustom["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("0", safeWithCustom["BOX64_DYNAREC_CALLRET"])
+        assertEquals("2", safeWithCustom["BOX64_DYNAREC_SAFEFLAGS"])
+        assertEquals("128", safeWithCustom["BOX64_DYNAREC_FORWARD"])
+
+        // affectsDynaCache returns false when only dynaCacheReadOnly changes
+        assertFalse(custom.affectsDynaCache(custom.copy(dynaCacheReadOnly = false)))
+        assertTrue(custom.affectsDynaCache(custom.copy(alignedAtomics = false)))
+        assertTrue(custom.affectsDynaCache(custom.copy(callRet = 0)))
     }
 
     @Test
@@ -267,6 +338,7 @@ class Box64AndProotEngineTest {
         assertEquals(engine.prootLoaderBinary.absolutePath, env["PROOT_LOADER"])
         assertEquals("/server", env["HOME"])
         assertEquals("/tmp", env["TMPDIR"])
+        assertEquals("/box64_cache", env["XDG_CACHE_HOME"])
         assertEquals("/usr/local/bin:/usr/bin:/bin", env["PATH"])
         assertEquals("/server:/usr/lib/box64-x86_64-linux-gnu", env["BOX64_LD_LIBRARY_PATH"])
         assertEquals("/etc/ssl/certs/ca-certificates.crt", env["CURL_CA_BUNDLE"])

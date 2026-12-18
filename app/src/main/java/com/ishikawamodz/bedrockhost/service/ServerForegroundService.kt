@@ -349,10 +349,19 @@ class ServerForegroundService : Service() {
                     manager.stopServer()
                 }
 
+                val customTuning = if (payload.options.presetOverride == Box64Preset.SAFE ||
+                    manager.runtimeState.value.presetOverride == Box64Preset.SAFE
+                ) {
+                    null
+                } else {
+                    snap?.settingsFor(resolvedInstance.id)?.customBox64Tuning
+                }
+                val launchOptions = payload.options.copy(customTuning = customTuning)
+
                 val result = manager.startServer(
                     instance = resolvedInstance,
                     serverDirectoryPath = payload.serverDir,
-                    options = payload.options,
+                    options = launchOptions,
                 )
                 startSucceeded = result.isSuccess
                 if (startSucceeded && appContainer != null) {

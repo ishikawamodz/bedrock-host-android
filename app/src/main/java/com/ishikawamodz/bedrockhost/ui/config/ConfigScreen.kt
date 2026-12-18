@@ -1,5 +1,6 @@
 package com.ishikawamodz.bedrockhost.ui.config
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,6 +25,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -48,11 +50,13 @@ import androidx.compose.foundation.layout.fitInside
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.WindowInsetsRulers
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ishikawamodz.bedrockhost.bds.GameplayQuickPreset
 import com.ishikawamodz.bedrockhost.bds.PropertyDiffEntry
 import com.ishikawamodz.bedrockhost.bds.PropertyLine
+import com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning
 import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.theme.BedrockColors
 import com.ishikawamodz.bedrockhost.core.theme.BedrockNumericStyles
@@ -99,6 +103,8 @@ fun ConfigScreen(
         onDismissVanillaSafePreview = viewModel::dismissVanillaSafePreview,
         onConfirmApplyVanillaSafe = viewModel::confirmApplyVanillaSafe,
         onRequestBox64Preset = viewModel::requestBox64Preset,
+        onUpdateCustomBox64Tuning = viewModel::updateCustomBox64Tuning,
+        onResetCustomBox64Tuning = viewModel::resetCustomBox64Tuning,
         onSetRootChrootEnabled = viewModel::setRootChrootEnabled,
         onSetDynaCacheEnabled = viewModel::setDynaCacheEnabled,
         onSetDynarecPause = viewModel::setDynarecPause,
@@ -132,6 +138,8 @@ fun ConfigScreenContent(
     onClearDynaCache: () -> Unit,
     modifier: Modifier = Modifier,
     onSetRootChrootEnabled: (Boolean) -> Unit = {},
+    onUpdateCustomBox64Tuning: ((Box64CustomTuning) -> Box64CustomTuning) -> Unit = {},
+    onResetCustomBox64Tuning: () -> Unit = {},
     onStageGameplayPreset: (GameplayQuickPreset) -> Unit = {},
     filesContent: @Composable () -> Unit = {},
 ) {
@@ -182,6 +190,8 @@ fun ConfigScreenContent(
             ConfigSubSection.ENGINE_BOX64 -> EngineBox64Section(
                 state = state,
                 onRequestBox64Preset = onRequestBox64Preset,
+                onUpdateCustomBox64Tuning = onUpdateCustomBox64Tuning,
+                onResetCustomBox64Tuning = onResetCustomBox64Tuning,
                 onSetRootChrootEnabled = onSetRootChrootEnabled,
                 onSetDynaCacheEnabled = onSetDynaCacheEnabled,
                 onSetDynarecPause = onSetDynarecPause,
@@ -623,6 +633,8 @@ fun VanillaSafeDiffSheetContent(
 private fun EngineBox64Section(
     state: ConfigUiState,
     onRequestBox64Preset: (Box64Preset) -> Unit,
+    onUpdateCustomBox64Tuning: ((Box64CustomTuning) -> Box64CustomTuning) -> Unit,
+    onResetCustomBox64Tuning: () -> Unit,
     onSetRootChrootEnabled: (Boolean) -> Unit,
     onSetDynaCacheEnabled: (Boolean) -> Unit,
     onSetDynarecPause: (Boolean) -> Unit,
@@ -632,6 +644,8 @@ private fun EngineBox64Section(
 ) {
     val activePreset = state.selectedServer?.box64Preset ?: Box64Preset.BALANCED
     val settings = state.serverSettings
+    val customTuning = settings.customBox64Tuning
+    val isSafePreset = activePreset == Box64Preset.SAFE
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -650,27 +664,37 @@ private fun EngineBox64Section(
                         style = MaterialTheme.typography.titleMedium,
                         color = BedrockColors.TextPrimary,
                         maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
+                    val (pillBg, pillBorder, pillText) = when (state.backendBadge) {
+                        ExecutionBackendBadge.PROOT_FALLBACK -> Triple(
+                            BedrockColors.WarningContainer,
+                            BedrockColors.StatusWarning,
+                            BedrockColors.StatusWarning,
+                        )
+                        ExecutionBackendBadge.ROOT_CHROOT -> Triple(
+                            BedrockColors.OnlineContainer,
+                            BedrockColors.StatusOnline,
+                            BedrockColors.StatusOnline,
+                        )
+                        ExecutionBackendBadge.ROOT_ARMED -> Triple(
+                            BedrockColors.CobaltMuted,
+                            BedrockColors.CobaltAccent,
+                            BedrockColors.TextPrimary,
+                        )
+                        ExecutionBackendBadge.PROOT -> Triple(
+                            BedrockColors.GraphiteElevated,
+                            BedrockColors.GraphiteBorder,
+                            BedrockColors.TextSecondary,
+                        )
+                    }
                     StatusPill(
-                        text = state.activeBackendLabel,
-                        containerColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
-                            BedrockColors.OnlineContainer
-                        } else {
-                            BedrockColors.GraphiteElevated
-                        },
-                        borderColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
-                            BedrockColors.StatusOnline
-                        } else {
-                            BedrockColors.GraphiteBorder
-                        },
-                        textColor = if (state.isRootChrootActive || state.rootChrootEnabled) {
-                            BedrockColors.StatusOnline
-                        } else {
-                            BedrockColors.TextSecondary
-                        },
+                        text = state.backendBadge.label,
+                        containerColor = pillBg,
+                        borderColor = pillBorder,
+                        textColor = pillText,
                     )
                 }
                 FlagSwitchRow(
@@ -698,7 +722,7 @@ private fun EngineBox64Section(
                     color = BedrockColors.TextPrimary,
                 )
                 Text(
-                    text = "Uses exact upstream Box64 v0.4.4 variables. Changes apply on next server start/restart.",
+                    text = "Uses exact upstream Box64 v0.4.4 variables. Switching presets clears DynaCache while stopped and applies on next start.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = BedrockColors.TextSecondary,
                 )
@@ -755,7 +779,7 @@ private fun EngineBox64Section(
                                     Box64Preset.BALANCED ->
                                         "Fastest safe — STRONGMEM=2, SAFEFLAGS=2, WEAKBARRIER=1, DynaCache on"
                                     Box64Preset.PERFORMANCE ->
-                                        "Faster chunks — BIGBLOCK=2, CALLRET=1, STRONGMEM=1 • Auto-recovers to Safe on crash"
+                                        "Faster chunks — STRONGMEM=1, FORWARD=256, SAFEFLAGS=1, BIGBLOCK=0 • Auto-recovers to Safe"
                                     Box64Preset.SAFE ->
                                         "Strict fallback — DynaCache off, WEAKBARRIER=0, strict FP/flags"
                                 }
@@ -765,6 +789,148 @@ private fun EngineBox64Section(
                                     color = BedrockColors.TextSecondary,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "advanced-dynarec-tuning-card") {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Advanced DynaRec Tuning",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BedrockColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val tuneLabel = when {
+                        isSafePreset && customTuning.enabled -> "Ignored (Safe)"
+                        customTuning.enabled -> "Custom"
+                        else -> "Off"
+                    }
+                    val (tuneBg, tuneBorder, tuneText) = when {
+                        isSafePreset && customTuning.enabled -> Triple(
+                            BedrockColors.WarningContainer,
+                            BedrockColors.StatusWarning,
+                            BedrockColors.StatusWarning,
+                        )
+                        customTuning.enabled -> Triple(
+                            BedrockColors.CobaltMuted,
+                            BedrockColors.CobaltAccent,
+                            BedrockColors.TextPrimary,
+                        )
+                        else -> Triple(
+                            BedrockColors.GraphiteElevated,
+                            BedrockColors.GraphiteBorder,
+                            BedrockColors.TextSecondary,
+                        )
+                    }
+                    StatusPill(
+                        text = tuneLabel,
+                        containerColor = tuneBg,
+                        borderColor = tuneBorder,
+                        textColor = tuneText,
+                    )
+                }
+
+                FlagSwitchRow(
+                    title = "Enable Custom DynaRec Overrides",
+                    subtitle = "Opt-in validated Box64 v0.4.4 flags. Always ignored when Safe preset or crash recovery is active.",
+                    checked = customTuning.enabled,
+                    enabled = !isSafePreset,
+                    onCheckedChange = { enabled ->
+                        onUpdateCustomBox64Tuning { it.copy(enabled = enabled) }
+                    },
+                )
+
+                if (isSafePreset && customTuning.enabled) {
+                    Text(
+                        text = "Safe preset is active: custom overrides are ignored until switching to Default or Performance.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.StatusWarning,
+                    )
+                }
+
+                AnimatedVisibility(visible = customTuning.enabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        TuningOptionChipRow(
+                            label = "STRONGMEM",
+                            hint = "Memory ordering (2 = safest, 1 = faster)",
+                            options = Box64CustomTuning.ALLOWED_STRONGMEM,
+                            selectedValue = customTuning.strongMem,
+                            enabled = !isSafePreset,
+                            onSelect = { v -> onUpdateCustomBox64Tuning { it.copy(strongMem = v) } },
+                        )
+                        TuningOptionChipRow(
+                            label = "BIGBLOCK",
+                            hint = "0 = BDS-safe (1–2 may crash on some builds)",
+                            options = Box64CustomTuning.ALLOWED_BIGBLOCK,
+                            selectedValue = customTuning.bigBlock,
+                            enabled = !isSafePreset,
+                            onSelect = { v -> onUpdateCustomBox64Tuning { it.copy(bigBlock = v) } },
+                        )
+                        TuningOptionChipRow(
+                            label = "CALLRET",
+                            hint = "0 = safe, 1 = fast, 2 = dirty-block safe return",
+                            options = Box64CustomTuning.ALLOWED_CALLRET,
+                            selectedValue = customTuning.callRet,
+                            enabled = !isSafePreset,
+                            onSelect = { v -> onUpdateCustomBox64Tuning { it.copy(callRet = v) } },
+                        )
+                        TuningOptionChipRow(
+                            label = "SAFEFLAGS",
+                            hint = "x86 flag preservation (1 = balanced, 2 = strictest)",
+                            options = Box64CustomTuning.ALLOWED_SAFEFLAGS,
+                            selectedValue = customTuning.safeFlags,
+                            enabled = !isSafePreset,
+                            onSelect = { v -> onUpdateCustomBox64Tuning { it.copy(safeFlags = v) } },
+                        )
+                        TuningOptionChipRow(
+                            label = "FORWARD",
+                            hint = "Max forward block scan instructions",
+                            options = Box64CustomTuning.ALLOWED_FORWARD,
+                            selectedValue = customTuning.forward,
+                            enabled = !isSafePreset,
+                            onSelect = { v -> onUpdateCustomBox64Tuning { it.copy(forward = v) } },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        FlagSwitchRow(
+                            title = "Aligned Atomics (ALIGNED_ATOMICS=1)",
+                            subtitle = "ARM64-only faster aligned atomic operations (clears DynaCache when changed)",
+                            checked = customTuning.alignedAtomics,
+                            enabled = !isSafePreset,
+                            onCheckedChange = { checked ->
+                                onUpdateCustomBox64Tuning { it.copy(alignedAtomics = checked) }
+                            },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        FlagSwitchRow(
+                            title = "Read-Only DynaCache (DYNACACHE=2)",
+                            subtitle = "Reads warmed JIT cache without disk writes (never wipes /box64_cache)",
+                            checked = customTuning.dynaCacheReadOnly && settings.dynaCacheEnabled && !isSafePreset,
+                            enabled = settings.dynaCacheEnabled && !isSafePreset,
+                            onCheckedChange = { checked ->
+                                onUpdateCustomBox64Tuning { it.copy(dynaCacheReadOnly = checked) }
+                            },
+                        )
+                        OutlinedButton(
+                            onClick = onResetCustomBox64Tuning,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Reset to Defaults",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -781,8 +947,8 @@ private fun EngineBox64Section(
                 FlagSwitchRow(
                     title = "BOX64_DYNACACHE",
                     subtitle = "Cache translated JIT blocks (${formatBytes(state.dynaCacheSizeBytes)} used)",
-                    checked = settings.dynaCacheEnabled && activePreset != Box64Preset.SAFE,
-                    enabled = activePreset != Box64Preset.SAFE,
+                    checked = settings.dynaCacheEnabled && !isSafePreset,
+                    enabled = !isSafePreset,
                     onCheckedChange = onSetDynaCacheEnabled,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -854,6 +1020,55 @@ private fun EngineBox64Section(
 }
 
 @Composable
+private fun TuningOptionChipRow(
+    label: String,
+    hint: String,
+    options: List<Int>,
+    selectedValue: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val contentAlpha = if (enabled) 1f else 0.48f
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            style = BedrockNumericStyles.bodyNumeric,
+            color = BedrockColors.TextPrimary.copy(alpha = contentAlpha),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = hint,
+            style = MaterialTheme.typography.labelSmall,
+            color = BedrockColors.TextSecondary.copy(alpha = contentAlpha),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            options.forEach { value ->
+                FilterChip(
+                    selected = selectedValue == value,
+                    enabled = enabled,
+                    onClick = { onSelect(value) },
+                    label = {
+                        Text(
+                            text = value.toString(),
+                            style = BedrockNumericStyles.labelNumeric,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun FlagSwitchRow(
     title: String,
     subtitle: String,
@@ -861,6 +1076,7 @@ private fun FlagSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
 ) {
+    val contentAlpha = if (enabled) 1f else 0.48f
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -870,12 +1086,12 @@ private fun FlagSwitchRow(
             Text(
                 text = title,
                 style = BedrockNumericStyles.bodyNumeric,
-                color = BedrockColors.TextPrimary,
+                color = BedrockColors.TextPrimary.copy(alpha = contentAlpha),
             )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelMedium,
-                color = BedrockColors.TextSecondary,
+                color = BedrockColors.TextSecondary.copy(alpha = contentAlpha),
             )
         }
         Spacer(modifier = Modifier.width(12.dp))

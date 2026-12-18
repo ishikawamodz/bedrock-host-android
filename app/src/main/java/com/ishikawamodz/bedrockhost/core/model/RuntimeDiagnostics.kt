@@ -20,6 +20,8 @@ data class RuntimeDiagnostics(
     val dynaCacheEnabled: Boolean = true,
     val dynaCacheSizeBytes: Long = 0L,
     val selfCheckOutput: String? = null,
+    val activeBackendId: String = "proot-box64",
+    val backendFallbackReason: String? = null,
 ) {
     init {
         require(deviceAbi.isNotBlank()) { "deviceAbi must not be blank" }
@@ -48,6 +50,10 @@ data class RuntimeDiagnostics(
             appendLine("Page size: $pageSizeBytes bytes")
             nonStandardPageSizeNote?.let { appendLine("Note: $it") }
             appendLine("CPU cores: $cpuCoreCount")
+            appendLine("Backend: $activeBackendId")
+            if (!backendFallbackReason.isNullOrBlank()) {
+                appendLine("Backend fallback: ${backendFallbackReason.trim()}")
+            }
             appendLine("PRoot present: $prootPresent (loader: $prootLoaderPresent)")
             appendLine("Rootfs installed: $rootfsInstalled")
             appendLine("Playit installed: $playitInstalled")

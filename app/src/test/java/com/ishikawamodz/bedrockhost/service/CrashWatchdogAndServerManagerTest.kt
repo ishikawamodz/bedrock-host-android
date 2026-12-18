@@ -577,4 +577,119 @@ class CrashWatchdogAndServerManagerTest {
             ),
         )
     }
+
+    @Test
+    fun `CrashWatchdog routes exit 1 with CrashReporter to RecoverSigsegv and keeps ordinary exit 1 as RecordCrash`() {
+        var now = 1_000_000L
+        val watchdog = CrashWatchdog(nowEpochMs = { now })
+
+        // Ordinary exit 1 without CrashReporter -> RecordCrash
+        val plainExit1 = watchdog.onProcessExited(exitCode = 1, userRequestedStop = false, crashReporterDetected = false)
+        assertTrue(plainExit1 is WatchdogDecision.RecordCrash)
+
+        // Reset and trigger exit 1 with CrashReporter -> RecoverSigsegv (wipe cache + SAFE)
+        watchdog.reset()
+        val firstCrashReporter = watchdog.onProcessExited(exitCode = 1, userRequestedStop = false, crashReporterDetected = true)
+        assertTrue(firstCrashReporter is WatchdogDecision.RecoverSigsegv)
+        val recover = firstCrashReporter as WatchdogDecision.RecoverSigsegv
+        assertTrue(recover.wipeBox64Cache)
+        assertTrue(recover.disableDynaCacheNextLaunch)
+        assertEquals(Box64Preset.SAFE, recover.retryPreset)
+
+        // Repeated CrashReporter exit 1 -> Halt
+        now += 15_000L
+        val repeated = watchdog.onProcessExited(exitCode = 1, userRequestedStop = false, crashReporterDetected = true)
+        assertTrue(repeated is WatchdogDecision.Halt)
+        assertTrue((repeated as WatchdogDecision.Halt).reason.contains("CrashReporter"))
+    }
+
+    @Test
+    fun `ServerManager triggers RecoverSigsegv on CrashReporter exit 1 and ignores customTuning on SAFE retry`() =
+        runTest {
+            val serverDir = tempFolder.newFolder("srv-cr")
+            File(serverDir, "bedrock_server").writeText("elf")
+            val cacheDir = tempFolder.newFolder("box64_cache_cr")
+            val staleCache = File(cacheDir, "bad_jit.bin").apply { writeText("corrupt") }
+
+            val launches = mutableListOf<RuntimeLaunchSpec>()
+            val engine = object : RuntimeEngine {
+                override val id = "fake-cr"
+                override suspend fun launch(spec: RuntimeLaunchSpec): RuntimeProcessHandle {
+                    launches += spec
+                    val exit = CompletableDeferred<Int>()
+                    return object : RuntimeProcessHandle {
+                        override val pid = 400L + launches.size
+                        override val outputLines = kotlinx.coroutines.flow.flow {
+                            if (launches.size == 1) {
+                                emit("[INFO] Accepting clients")
+                                emit("[2026-12-18 17:00:07:630 ERROR] CrashReporter: generating dump")
+                                exit.complete(1)
+                            } else {
+                                emit("[INFO] Server started.")
+                                exit.complete(0)
+                            }
+                        }
+                        override val exitCode = exit
+                        override suspend fun writeStdinLine(line: String) = Unit
+                        override fun destroy() = Unit
+                        override fun destroyForcibly() = Unit
+                    }
+                }
+                override suspend fun executeOneshot(spec: RuntimeLaunchSpec) = RuntimeExecResult(0, "", "")
+                override suspend fun probeDiagnostics() = RuntimeDiagnostics("arm64-v8a", 4096, true, true, true)
+            }
+
+            val adapter = BedrockVanillaAdapter(
+                runtimeEngine = engine,
+                commandSanitizer = StdinCommandSanitizer::sanitize,
+                configUpdater = { _, _ -> Result.success(Unit) },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val manager = ServerManager(
+                adapter = adapter,
+                box64CacheDir = cacheDir,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val instance = ServerInstance(
+                id = "srv-cr",
+                name = "CR Test",
+                box64Preset = Box64Preset.PERFORMANCE,
+                createdAtEpochMs = 1L,
+            )
+            val customTuning = com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning(
+                enabled = true,
+                strongMem = 0,
+                bigBlock = 2,
+                callRet = 1,
+                alignedAtomics = true,
+                dynaCacheReadOnly = true,
+            )
+
+            manager.startServer(
+                instance = instance,
+                serverDirectoryPath = serverDir.absolutePath,
+                options = com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions(customTuning = customTuning),
+            )
+            testScheduler.advanceUntilIdle()
+
+            assertFalse("Stale cache must be wiped on CrashReporter exit 1", staleCache.exists())
+            assertTrue(manager.runtimeState.value.pendingRecovery is WatchdogDecision.RecoverSigsegv)
+            assertEquals(Box64Preset.SAFE, manager.runtimeState.value.presetOverride)
+            assertTrue(manager.runtimeState.value.dynaCacheDisabledForRecovery)
+
+            // Retry must use pure SAFE and completely ignore customTuning
+            manager.startServer(
+                instance = instance,
+                serverDirectoryPath = serverDir.absolutePath,
+                options = com.ishikawamodz.bedrockhost.runtime.BedrockLaunchOptions(customTuning = customTuning),
+            )
+            testScheduler.advanceUntilIdle()
+            assertEquals(2, launches.size)
+            assertEquals("0", launches[1].environment["BOX64_DYNACACHE"])
+            assertEquals("2", launches[1].environment["BOX64_DYNAREC_STRONGMEM"])
+            assertEquals("0", launches[1].environment["BOX64_DYNAREC_BIGBLOCK"])
+            assertEquals("0", launches[1].environment["BOX64_DYNAREC_CALLRET"])
+            assertFalse(launches[1].environment.containsKey("BOX64_DYNAREC_ALIGNED_ATOMICS"))
+            manager.shutdown()
+        }
 }

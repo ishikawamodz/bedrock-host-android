@@ -30,6 +30,8 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -60,11 +62,13 @@ class RootChrootRuntimeEngine(
     private val rootProbeTimeoutMs: Long = DEFAULT_ROOT_PROBE_TIMEOUT_MS,
     private val oneshotTimeoutMs: Long = DEFAULT_ONESHOT_TIMEOUT_MS,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val asyncPidPollTimeoutMs: Long = DEFAULT_ASYNC_PID_POLL_TIMEOUT_MS,
 ) : RuntimeEngine {
 
     companion object {
         const val ENGINE_ID = "root-chroot-box64"
-        const val DEFAULT_PID_POLL_TIMEOUT_MS = 2_000L
+        const val DEFAULT_PID_POLL_TIMEOUT_MS = 1_000L
+        const val DEFAULT_ASYNC_PID_POLL_TIMEOUT_MS = 15_000L
         const val DEFAULT_PID_POLL_INTERVAL_MS = 25L
         const val DEFAULT_RELABEL_TIMEOUT_MS = 4_000L
         const val DEFAULT_ROOT_PROBE_TIMEOUT_MS = 3_000L
@@ -154,6 +158,7 @@ class RootChrootRuntimeEngine(
         val env = linkedMapOf(
             "HOME" to "/server",
             "TMPDIR" to "/tmp",
+            "XDG_CACHE_HOME" to "/box64_cache",
             "PATH" to "/usr/local/bin:/usr/bin:/bin",
             "BOX64_LD_LIBRARY_PATH" to "/server:/usr/lib/box64-x86_64-linux-gnu",
             "CURL_CA_BUNDLE" to "/etc/ssl/certs/ca-certificates.crt",
@@ -251,11 +256,25 @@ class RootChrootRuntimeEngine(
             appendLine("mount --bind /proc \"\$ROOTFS/proc\" || mount -t proc proc \"\$ROOTFS/proc\"")
             appendLine("mount --bind /sys \"\$ROOTFS/sys\"")
             // Isolated private tmpfs /dev (NEVER bind full host /dev).
+            // Use mknod for char devices first because Android Toybox mount rejects
+            // S_ISCHR -> S_ISREG bind mounts; fall back to bind mount if mknod is restricted.
             appendLine("mount -t tmpfs -o rw,nosuid,noexec,mode=0755 tmpfs \"\$ROOTFS/dev\"")
-            appendLine("for DEV_NODE in null zero urandom random; do")
-            appendLine("  : > \"\$ROOTFS/dev/\$DEV_NODE\"")
-            appendLine("  mount --bind \"/dev/\$DEV_NODE\" \"\$ROOTFS/dev/\$DEV_NODE\"")
-            appendLine("done")
+            appendLine(
+                "mknod -m 0666 \"\$ROOTFS/dev/null\" c 1 3 2>/dev/null || " +
+                    "{ : > \"\$ROOTFS/dev/null\" && mount --bind /dev/null \"\$ROOTFS/dev/null\"; }",
+            )
+            appendLine(
+                "mknod -m 0666 \"\$ROOTFS/dev/zero\" c 1 5 2>/dev/null || " +
+                    "{ : > \"\$ROOTFS/dev/zero\" && mount --bind /dev/zero \"\$ROOTFS/dev/zero\"; }",
+            )
+            appendLine(
+                "mknod -m 0666 \"\$ROOTFS/dev/random\" c 1 8 2>/dev/null || " +
+                    "{ : > \"\$ROOTFS/dev/random\" && mount --bind /dev/random \"\$ROOTFS/dev/random\"; }",
+            )
+            appendLine(
+                "mknod -m 0666 \"\$ROOTFS/dev/urandom\" c 1 9 2>/dev/null || " +
+                    "{ : > \"\$ROOTFS/dev/urandom\" && mount --bind /dev/urandom \"\$ROOTFS/dev/urandom\"; }",
+            )
             appendLine("ln -sf /proc/self/fd \"\$ROOTFS/dev/fd\"")
             appendLine("ln -sf /proc/self/fd/0 \"\$ROOTFS/dev/stdin\"")
             appendLine("ln -sf /proc/self/fd/1 \"\$ROOTFS/dev/stdout\"")
@@ -432,12 +451,25 @@ class RootChrootRuntimeEngine(
             }
         }
 
-        val resolvedRealPid = pollRealPidFromFile(pidFile, exitDeferred)
-        val exposedPid = resolvedRealPid ?: child.pid
+        val pidRef = AtomicLong(child.pid)
+        val realPidCaptured = AtomicBoolean(false)
+        val initialRealPid = pollRealPidFromFile(pidFile, exitDeferred, pidPollTimeoutMs)
+        if (initialRealPid != null) {
+            pidRef.set(initialRealPid)
+            realPidCaptured.set(true)
+        } else if (!exitDeferred.isCompleted && asyncPidPollTimeoutMs > 0L) {
+            processScope.launch {
+                val delayedPid = pollRealPidFromFile(pidFile, exitDeferred, asyncPidPollTimeoutMs)
+                if (delayedPid != null) {
+                    pidRef.set(delayedPid)
+                    realPidCaptured.set(true)
+                }
+            }
+        }
         val outputFlow: Flow<String> = outputChannel.receiveAsFlow()
 
         return object : RuntimeProcessHandle {
-            override val pid: Long = exposedPid
+            override val pid: Long get() = pidRef.get()
             override val outputLines: Flow<String> = outputFlow
             override val exitCode: kotlinx.coroutines.Deferred<Int> = exitDeferred
 
@@ -451,15 +483,21 @@ class RootChrootRuntimeEngine(
 
             override fun destroy() {
                 runCatching { child.destroy() }
-                if (resolvedRealPid != null && resolvedRealPid > 1L) {
-                    dispatchSafeRootKill(resolvedRealPid, force = false)
+                if (!exitDeferred.isCompleted && realPidCaptured.get()) {
+                    val realPid = pidRef.get()
+                    if (realPid > 1L) {
+                        dispatchSafeRootKill(realPid, force = false)
+                    }
                 }
             }
 
             override fun destroyForcibly() {
                 runCatching { child.destroyForcibly() }
-                if (resolvedRealPid != null && resolvedRealPid > 1L) {
-                    dispatchSafeRootKill(resolvedRealPid, force = true)
+                if (!exitDeferred.isCompleted && realPidCaptured.get()) {
+                    val realPid = pidRef.get()
+                    if (realPid > 1L) {
+                        dispatchSafeRootKill(realPid, force = true)
+                    }
                 }
             }
         }
@@ -520,14 +558,22 @@ class RootChrootRuntimeEngine(
                     }
                 }
             } catch (_: TimeoutCancellationException) {
+                val realPid = readValidPidFromFile(pidFile)
                 runCatching { child.destroyForcibly() }
+                if (realPid != null) {
+                    dispatchSafeRootKill(realPid, force = true)
+                }
                 RuntimeExecResult(
                     exitCode = 124,
                     stdout = "",
                     stderr = "Command timed out after ${oneshotTimeoutMs}ms",
                 )
             } catch (t: Throwable) {
+                val realPid = readValidPidFromFile(pidFile)
                 runCatching { child.destroyForcibly() }
+                if (realPid != null) {
+                    dispatchSafeRootKill(realPid, force = true)
+                }
                 if (t is CancellationException) throw t
                 throw t
             } finally {
@@ -536,25 +582,28 @@ class RootChrootRuntimeEngine(
         }
 
     override suspend fun probeDiagnostics(): RuntimeDiagnostics {
-        return prootEngine.probeDiagnostics()
+        return prootEngine.probeDiagnostics().copy(activeBackendId = ENGINE_ID)
+    }
+
+    private fun readValidPidFromFile(pidFile: File): Long? {
+        return runCatching {
+            if (pidFile.isFile) {
+                pidFile.readText(StandardCharsets.UTF_8).trim().toLongOrNull()
+            } else {
+                null
+            }
+        }.getOrNull()?.takeIf { it > 1L }
     }
 
     private suspend fun pollRealPidFromFile(
         pidFile: File,
         exitDeferred: CompletableDeferred<Int>,
+        timeoutMs: Long,
     ): Long? {
-        val deadline = System.currentTimeMillis() + pidPollTimeoutMs.coerceAtLeast(0L)
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
         while (true) {
-            val parsed = withContext(ioDispatcher) {
-                runCatching {
-                    if (pidFile.isFile) {
-                        pidFile.readText(StandardCharsets.UTF_8).trim().toLongOrNull()
-                    } else {
-                        null
-                    }
-                }.getOrNull()
-            }
-            if (parsed != null && parsed > 1L) {
+            val parsed = withContext(ioDispatcher) { readValidPidFromFile(pidFile) }
+            if (parsed != null) {
                 return parsed
             }
             if (exitDeferred.isCompleted || System.currentTimeMillis() >= deadline) {

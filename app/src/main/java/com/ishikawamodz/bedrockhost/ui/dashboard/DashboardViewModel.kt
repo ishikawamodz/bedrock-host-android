@@ -60,6 +60,27 @@ fun formatServerSubtitle(
     return "$versionPart • $presetDisplayName"
 }
 
+fun formatDashboardBackendLabel(
+    isRootChrootActive: Boolean,
+    degradedNoSeccomp: Boolean,
+): String = when {
+    isRootChrootActive -> "Root Chroot"
+    degradedNoSeccomp -> "PRoot (No Seccomp)"
+    else -> "PRoot"
+}
+
+fun formatDashboardEngineMetadata(
+    presetDisplayName: String,
+    isRootChrootActive: Boolean,
+    degradedNoSeccomp: Boolean,
+): String {
+    val backend = formatDashboardBackendLabel(
+        isRootChrootActive = isRootChrootActive,
+        degradedNoSeccomp = degradedNoSeccomp,
+    )
+    return "Box64 • $presetDisplayName • $backend"
+}
+
 internal fun formatHostWithPort(rawHost: String, defaultPort: Int): String {
     val trimmed = rawHost.trim()
     if (trimmed.isEmpty()) return ""
@@ -120,6 +141,7 @@ data class DashboardUiState(
     val leanHostModeEnabled: Boolean = false,
     val focusPriorityModeEnabled: Boolean = false,
     val autoOledOnServerStart: Boolean = false,
+    val isRootChrootActive: Boolean = false,
 ) {
     val activeSelectedServerIsRunningOrStarting: Boolean
         get() = runtimeState.isRunningOrStarting &&
@@ -157,9 +179,11 @@ data class DashboardUiState(
             if (!activeSameServer && runtimeState.isRunningOrStarting) {
                 return DashboardStatusKind.STOPPED
             }
-            val degradedSeccomp = (diagnostics?.isDegradedNoSeccomp == true) ||
-                persistedSelfCheckDegradedNoSeccomp ||
-                serverSettings.forceNoSeccomp
+            val degradedSeccomp = !isRootChrootActive && (
+                (diagnostics?.isDegradedNoSeccomp == true) ||
+                    persistedSelfCheckDegradedNoSeccomp ||
+                    serverSettings.forceNoSeccomp
+                )
             return when (runtimeState.serverState) {
                 ServerState.Stopped -> DashboardStatusKind.STOPPED
                 is ServerState.Preparing -> DashboardStatusKind.PREPARING
@@ -270,6 +294,7 @@ class DashboardViewModel(
     private val networkDiagnosticsManager: NetworkDiagnosticsManager,
     private val playitTunnelManager: PlayitTunnelManager,
     telemetrySource: VisibilityGatedTelemetrySource,
+    private val adaptiveRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine? = null,
 ) : ViewModel() {
 
     /**
@@ -308,6 +333,8 @@ class DashboardViewModel(
             selected.id == probe.bdsCheckedForServerId &&
             probe.bdsBinaryInstalled
         val ready = probe.isRuntimeReady || installState is RuntimeInstallState.Ready
+        val rootChrootActive = runtimeState.isRunningOrStarting &&
+            (adaptiveRuntimeEngine?.isRootChrootActive == true)
         DashboardUiState(
             selectedServer = selected,
             serverSettings = settings,
@@ -330,12 +357,17 @@ class DashboardViewModel(
             leanHostModeEnabled = storeSnap.leanHostModeEnabled,
             focusPriorityModeEnabled = storeSnap.focusPriorityModeEnabled,
             autoOledOnServerStart = storeSnap.autoOledOnServerStart,
+            isRootChrootActive = rootChrootActive,
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = DashboardUiState(),
     )
+
+    private suspend fun probeActiveDiagnostics(): RuntimeDiagnostics {
+        return (adaptiveRuntimeEngine ?: prootRuntimeEngine).probeDiagnostics()
+    }
 
     fun refreshEnvironment(context: Context) {
         refreshJob?.cancel()
@@ -368,7 +400,7 @@ class DashboardViewModel(
                 prootRuntimeEngine.clearSelfCheckState()
             }
 
-            val diagnostics = runCatching { prootRuntimeEngine.probeDiagnostics() }
+            val diagnostics = runCatching { probeActiveDiagnostics() }
                 .onFailure { if (it is CancellationException) throw it }
                 .getOrNull()
 
@@ -478,10 +510,10 @@ class DashboardViewModel(
                 degradedNoSeccomp = checkSuccess.isDegradedNoSeccomp,
             )
         }
-        val diagnostics = checkSuccess?.diagnostics
-            ?: runCatching { prootRuntimeEngine.probeDiagnostics() }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()
+        val diagnostics = runCatching { probeActiveDiagnostics() }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+            ?: checkSuccess?.diagnostics
         probeState.update {
             it.copy(
                 isSelfChecking = false,
@@ -516,7 +548,7 @@ class DashboardViewModel(
             } else if (!runtimeReady) {
                 prootRuntimeEngine.clearSelfCheckState()
             }
-            val diag = runCatching { prootRuntimeEngine.probeDiagnostics() }
+            val diag = runCatching { probeActiveDiagnostics() }
                 .onFailure { if (it is CancellationException) throw it }
                 .getOrNull()
             probeState.update { it.copy(diagnostics = diag, isRuntimeReady = runtimeReady) }
@@ -626,6 +658,7 @@ class DashboardViewModel(
         private val networkDiagnosticsManager: NetworkDiagnosticsManager,
         private val playitTunnelManager: PlayitTunnelManager,
         private val telemetrySource: VisibilityGatedTelemetrySource,
+        private val adaptiveRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -637,6 +670,7 @@ class DashboardViewModel(
                 networkDiagnosticsManager = networkDiagnosticsManager,
                 playitTunnelManager = playitTunnelManager,
                 telemetrySource = telemetrySource,
+                adaptiveRuntimeEngine = adaptiveRuntimeEngine,
             ) as T
         }
     }

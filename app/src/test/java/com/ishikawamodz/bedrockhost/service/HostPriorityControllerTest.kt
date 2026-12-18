@@ -356,4 +356,42 @@ class HostPriorityControllerTest {
             assertEquals(1, recoveryScripts.size)
             assertTrue(recoveryScripts.single().contains("scaling_governor"))
         }
+
+    @Test
+    fun `governor lock activates and restores cleanly even when rootPriorityBoostEnabled is false`() = runTest {
+        val markerFile = File(tempFolder.newFolder("gov-standalone"), "governor_restore.txt")
+        val scripts = mutableListOf<String>()
+        val controller = HostPriorityController(
+            dndPolicyController = FakeDndController(granted = false),
+            rootCommandExecutor = { script, _ ->
+                scripts += script
+                RootCommandResult(0, "", "")
+            },
+            appPidProvider = { 4445L },
+            ioDispatcher = Dispatchers.Unconfined,
+            governorRestoreFile = markerFile,
+        )
+        val console = ConsoleRingBuffer()
+        val config = FocusPriorityConfig(
+            focusPriorityModeEnabled = true,
+            focusAutoDndEnabled = false,
+            rootPriorityBoostEnabled = false,
+            rootPerformanceGovernorEnabled = true,
+        )
+
+        val result = controller.activate(config, rootChildPid = 5556L, consoleBuffer = console, isSecondPass = false)
+        assertFalse(result.rootBoostApplied)
+        assertTrue(result.rootGovernorLocked)
+        assertEquals(1, scripts.size)
+        assertTrue(scripts.single().contains("echo performance >"))
+        assertFalse("Must not run renice/ionice boost script", scripts.single().contains("renice"))
+        assertTrue(console.snapshot().any { it.text.contains("gov=performance") })
+
+        // Deactivate restores governor cleanly even though appliedRootAppPid is null
+        controller.deactivate()
+        assertEquals(2, scripts.size)
+        assertTrue(scripts.last().contains("scaling_governor"))
+        assertTrue(scripts.last().contains("rm -f \"\$MARKER\""))
+        assertFalse("Must not write oom_score_adj when root boost was never applied", scripts.last().contains("oom_score_adj"))
+    }
 }

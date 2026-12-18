@@ -85,7 +85,7 @@ class AppContainer(context: Context) {
             nativeLibraryDir = File(appContext.applicationInfo.nativeLibraryDir),
             downloader = OkHttpArtifactDownloader(okHttpClient),
             posixOps = AndroidPosixOps,
-            diagnosticsProbe = { prootRuntimeEngine.probeDiagnostics() },
+            diagnosticsProbe = { adaptiveRuntimeEngine.probeDiagnostics() },
         )
     }
 

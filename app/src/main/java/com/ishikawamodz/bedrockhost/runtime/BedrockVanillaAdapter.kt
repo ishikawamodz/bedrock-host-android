@@ -30,6 +30,7 @@ data class BedrockLaunchOptions(
     val dynaCacheEnabled: Boolean = true,
     val dynarecPause: Boolean = false,
     val presetOverride: Box64Preset? = null,
+    val customTuning: com.ishikawamodz.bedrockhost.core.model.Box64CustomTuning? = null,
 )
 
 /**
@@ -156,6 +157,7 @@ class BedrockVanillaAdapter(
                     environment = preset.toEnvMap(
                         dynaCacheEnabled = options.dynaCacheEnabled,
                         dynarecPause = options.dynarecPause,
+                        customTuning = options.customTuning,
                     ),
                     bindMounts = mapOf(serverDir.absolutePath to "/server"),
                 )

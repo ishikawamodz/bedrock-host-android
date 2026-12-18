@@ -205,15 +205,17 @@ class DashboardFormattingTest {
             line(1, "Starting Server"),
             line(2, "############"),
             line(3, "   "),
-            line(4, "IPv4 supported, port: 19132"),
-            line(5, "============"),
-            line(6, "Server started."),
-            line(7, "------------"),
-            line(8, "  *** ___ ###  "),
+            line(4, "[2026-12-18 17:00:06:976 INFO]"),
+            line(5, "[2026-12-18 17:00:06:977 INFO] IPv4 supported, port: 19132"),
+            line(6, "============"),
+            line(7, "[2026-12-18 17:00:07:120 WARN]"),
+            line(8, "Server started."),
+            line(9, "------------"),
+            line(10, "  *** ___ ###  "),
         )
         val filtered = filterMeaningfulMiniLogLines(mixed, maxLines = 3)
         assertEquals(
-            listOf("Starting Server", "IPv4 supported, port: 19132", "Server started."),
+            listOf("Starting Server", "[2026-12-18 17:00:06:977 INFO] IPv4 supported, port: 19132", "Server started."),
             filtered.map { it.text },
         )
 
@@ -225,5 +227,38 @@ class DashboardFormattingTest {
         )
         val fallback = filterMeaningfulMiniLogLines(onlyBanners, maxLines = 3)
         assertEquals(listOf("=====", "-----", "*****"), fallback.map { it.text })
+    }
+
+    @Test
+    fun `formatDashboardBackendLabel and formatDashboardEngineMetadata render concise unclipped labels`() {
+        assertEquals("Root Chroot", formatDashboardBackendLabel(isRootChrootActive = true, degradedNoSeccomp = false))
+        assertEquals("Root Chroot", formatDashboardBackendLabel(isRootChrootActive = true, degradedNoSeccomp = true))
+        assertEquals("PRoot", formatDashboardBackendLabel(isRootChrootActive = false, degradedNoSeccomp = false))
+        assertEquals("PRoot (No Seccomp)", formatDashboardBackendLabel(isRootChrootActive = false, degradedNoSeccomp = true))
+
+        assertEquals(
+            "Box64 • Performance • Root Chroot",
+            formatDashboardEngineMetadata(
+                presetDisplayName = Box64Preset.PERFORMANCE.displayName,
+                isRootChrootActive = true,
+                degradedNoSeccomp = false,
+            ),
+        )
+        assertEquals(
+            "Box64 • Default • PRoot",
+            formatDashboardEngineMetadata(
+                presetDisplayName = Box64Preset.BALANCED.displayName,
+                isRootChrootActive = false,
+                degradedNoSeccomp = false,
+            ),
+        )
+        assertEquals(
+            "Box64 • Default • PRoot (No Seccomp)",
+            formatDashboardEngineMetadata(
+                presetDisplayName = Box64Preset.BALANCED.displayName,
+                isRootChrootActive = false,
+                degradedNoSeccomp = true,
+            ),
+        )
     }
 }

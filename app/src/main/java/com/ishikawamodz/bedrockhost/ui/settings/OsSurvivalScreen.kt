@@ -517,12 +517,21 @@ fun OsSurvivalContent(
                     onCheckedChange = onToggleFocusPriorityMode,
                 )
 
+                if (!state.focusPriorityModeEnabled) {
+                    Text(
+                        text = "Enable Focus Mode above to activate Auto-DND and Root tuning options.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BedrockColors.StatusWarning,
+                    )
+                }
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 HostTuningSwitchRow(
                     title = "Auto-DND",
                     subtitle = "Silences distractions while BDS is running and restores your previous Do Not Disturb state on stop.",
                     checked = state.focusAutoDndEnabled,
+                    enabled = state.focusPriorityModeEnabled,
                     onCheckedChange = onToggleFocusAutoDnd,
                 )
 
@@ -550,6 +559,7 @@ fun OsSurvivalContent(
                     title = "Root OS Priority Boost",
                     subtitle = "Optional su boost: renice -10, ionice, oom_score_adj -200 on PRoot/Box64/BDS. Zero su calls unless enabled or tested.",
                     checked = state.rootPriorityBoostEnabled,
+                    enabled = state.focusPriorityModeEnabled,
                     onCheckedChange = onToggleRootPriorityBoost,
                 )
 
@@ -601,24 +611,28 @@ fun OsSurvivalContent(
                             title = "Pin Big Cores",
                             subtitle = "Pins server threads to performance cores on devices with 4+ big cores (automatically skipped on 2-big-core chips so chunk workers keep all cores).",
                             checked = state.rootPinBigCoresEnabled,
+                            enabled = state.focusPriorityModeEnabled,
                             onCheckedChange = onToggleRootPinBigCores,
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        HostTuningSwitchRow(
-                            title = "Lock CPU Governor (performance)",
-                            subtitle = "Pins CPU clocks at max while hosting and restores prior governor on stop. Recommended with active cooling.",
-                            checked = state.rootPerformanceGovernorEnabled,
-                            onCheckedChange = onToggleRootPerformanceGovernor,
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         HostTuningSwitchRow(
                             title = "Trim Background Apps",
                             subtitle = "Runs 'am kill-all' once on server start to reclaim cached background RAM.",
                             checked = state.rootTrimBackgroundAppsEnabled,
+                            enabled = state.focusPriorityModeEnabled,
                             onCheckedChange = onToggleRootTrimBackgroundApps,
                         )
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                HostTuningSwitchRow(
+                    title = "Lock CPU Governor (performance)",
+                    subtitle = "Optional su lock: pins CPU clocks at max while hosting and restores prior governor on stop (independent of Priority Boost). Recommended with active cooling.",
+                    checked = state.rootPerformanceGovernorEnabled,
+                    enabled = state.focusPriorityModeEnabled,
+                    onCheckedChange = onToggleRootPerformanceGovernor,
+                )
             }
         }
 
@@ -807,7 +821,9 @@ private fun HostTuningSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
+    val contentAlpha = if (enabled) 1f else 0.48f
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -817,17 +833,18 @@ private fun HostTuningSwitchRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                color = BedrockColors.TextPrimary,
+                color = BedrockColors.TextPrimary.copy(alpha = contentAlpha),
             )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelMedium,
-                color = BedrockColors.TextSecondary,
+                color = BedrockColors.TextSecondary.copy(alpha = contentAlpha),
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
         )
     }
