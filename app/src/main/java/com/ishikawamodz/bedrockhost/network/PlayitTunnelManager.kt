@@ -11,6 +11,7 @@ import com.ishikawamodz.bedrockhost.runtime.RuntimeProcessHandle
 import com.ishikawamodz.bedrockhost.runtime.SystemProcessExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -112,7 +113,10 @@ class PlayitTunnelManager(
     }
 
     private val mutex = Mutex()
-    private val supervisorScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ ->
+        // Swallow background pipe-close errors during abrupt process stop/exit.
+    }
+    private val supervisorScope = CoroutineScope(SupervisorJob() + ioDispatcher + exceptionHandler)
 
     private val _status = MutableStateFlow(PlayitStatus())
     val status: StateFlow<PlayitStatus> = _status.asStateFlow()
@@ -333,23 +337,35 @@ class PlayitTunnelManager(
 
             val outputPumpJob = supervisorScope.launch {
                 val stdoutJob = launch {
-                    BufferedReader(InputStreamReader(nativeProcess.stdoutStream, StandardCharsets.UTF_8)).use { r ->
-                        while (true) {
-                            val line = r.readLine() ?: break
-                            val cleanLine = redactSecret(line, config.secretKey)
-                            appendProbeLine(cleanLine)
-                            emitPlayitLog(cleanLine)
+                    try {
+                        BufferedReader(InputStreamReader(nativeProcess.stdoutStream, StandardCharsets.UTF_8)).use { r ->
+                            while (true) {
+                                val line = r.readLine() ?: break
+                                val cleanLine = redactSecret(line, config.secretKey)
+                                appendProbeLine(cleanLine)
+                                emitPlayitLog(cleanLine)
+                            }
                         }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: IOException) {
+                        // pipe closed on stop/exit
                     }
                 }
                 val stderrJob = launch {
-                    BufferedReader(InputStreamReader(nativeProcess.stderrStream, StandardCharsets.UTF_8)).use { r ->
-                        while (true) {
-                            val line = r.readLine() ?: break
-                            val cleanLine = redactSecret(line, config.secretKey)
-                            appendProbeLine(cleanLine)
-                            emitPlayitLog(cleanLine)
+                    try {
+                        BufferedReader(InputStreamReader(nativeProcess.stderrStream, StandardCharsets.UTF_8)).use { r ->
+                            while (true) {
+                                val line = r.readLine() ?: break
+                                val cleanLine = redactSecret(line, config.secretKey)
+                                appendProbeLine(cleanLine)
+                                emitPlayitLog(cleanLine)
+                            }
                         }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: IOException) {
+                        // pipe closed on stop/exit
                     }
                 }
                 val code = try {

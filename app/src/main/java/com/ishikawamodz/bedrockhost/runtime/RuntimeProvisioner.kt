@@ -101,12 +101,52 @@ class RuntimeProvisioner(
     private val prootLoaderSpec: RuntimeAssetSpec = ArtifactManifest.PROOT_LOADER_BIONIC,
     private val diagnosticsProbe: (suspend () -> RuntimeDiagnostics)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mountsFile: File = File("/proc/self/mounts"),
 ) : RuntimeProvider {
 
     companion object {
         const val MODE_OWNER_EXEC = 448 // 0700
         const val ROOTFS_DIR_NAME = "ubuntu-24.04-bds-rootfs"
         const val ROOTFS_MARKER_FILE_NAME = ".bedrockhost-rootfs-sha256"
+
+        /**
+         * Returns `true` if any active mount point in [mountsFile] equals [targetDir] or is mounted
+         * inside [targetDir], unescaping `/proc/self/mounts` octal escapes (e.g. `\040` spaces).
+         */
+        fun hasActiveMountsUnder(
+            targetDir: File,
+            mountsFile: File = File("/proc/self/mounts"),
+        ): Boolean {
+            if (!mountsFile.isFile) return false
+            val targetPath = runCatching { targetDir.canonicalPath }
+                .getOrElse { targetDir.absolutePath }
+                .trimEnd('/')
+            if (targetPath.isEmpty()) return false
+            val targetPrefix = "$targetPath/"
+            val lines = runCatching {
+                mountsFile.readLines(java.nio.charset.StandardCharsets.UTF_8)
+            }.getOrNull() ?: return false
+            for (line in lines) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val parts = trimmed.split(' ')
+                if (parts.size < 2) continue
+                val mountPoint = unescapeProcMountPath(parts[1]).trimEnd('/')
+                if (mountPoint == targetPath || mountPoint.startsWith(targetPrefix)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        internal fun unescapeProcMountPath(raw: String): String {
+            if (!raw.contains('\\')) return raw
+            return raw
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+        }
     }
 
     private val mutex = Mutex()
@@ -262,6 +302,11 @@ class RuntimeProvisioner(
     override suspend fun resetRuntime(): Result<Unit> = mutex.withLock {
         try {
             withContext(ioDispatcher) {
+                if (hasActiveMountsUnder(rootfsDir, mountsFile)) {
+                    throw IllegalStateException(
+                        "Cannot reset runtime while mounts are active under ${rootfsDir.name}. Stop the server first.",
+                    )
+                }
                 rootfsDir.deleteRecursively()
                 playitDir.deleteRecursively()
                 runtimeRootDir.listFiles()?.forEach { child ->

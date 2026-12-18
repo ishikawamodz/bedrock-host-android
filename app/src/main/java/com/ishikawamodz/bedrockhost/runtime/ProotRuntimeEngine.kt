@@ -8,6 +8,7 @@ import com.ishikawamodz.bedrockhost.core.model.Box64Preset
 import com.ishikawamodz.bedrockhost.core.model.RuntimeDiagnostics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +27,7 @@ import kotlinx.coroutines.withTimeout
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.Inet4Address
@@ -255,7 +257,9 @@ class ProotRuntimeEngine(
         val rootfsEtc = File(rootfsDir, "etc").apply { mkdirs() }
         File(rootfsDir, "proc").mkdirs()
         File(rootfsDir, "dev").mkdirs()
+        File(rootfsDir, "dev/pts").mkdirs()
         val rootfsDevShm = File(rootfsDir, "dev/shm").apply { mkdirs() }
+        File(rootfsDir, "sys").mkdirs()
         val rootfsSysCpu = File(rootfsDir, "sys/devices/system/cpu").apply { mkdirs() }
         check(rootfsServer.isDirectory && rootfsBox64Cache.isDirectory) {
             "Failed to prepare rootfs runtime directories"
@@ -295,10 +299,11 @@ class ProotRuntimeEngine(
         }
 
         val uid = posixOps.myUid()
-        val passwdEntry = "aid_$uid:x:$uid:$uid::/server:/bin/sh"
+        val passwdUser = "aid_$uid"
+        val passwdEntry = "$passwdUser:x:$uid:$uid::/server:/bin/sh"
         val passwdFile = File(rootfsEtc, "passwd")
         val existingPasswd = if (passwdFile.isFile) passwdFile.readText(StandardCharsets.UTF_8) else ""
-        val hasUidLine = existingPasswd.lineSequence().any { it.startsWith("aid_$uid:") }
+        val hasUidLine = existingPasswd.lineSequence().any { it.startsWith("$passwdUser:") }
         if (!hasUidLine) {
             val updatedPasswd = buildString {
                 if (existingPasswd.isNotBlank()) {
@@ -310,6 +315,50 @@ class ProotRuntimeEngine(
             }
             passwdFile.writeText(updatedPasswd, StandardCharsets.UTF_8)
             posixOps.chmod(passwdFile.absolutePath, MODE_FILE_PLAIN)
+        }
+
+        val groupFile = File(rootfsEtc, "group")
+        if (Files.isSymbolicLink(groupFile.toPath())) {
+            groupFile.delete()
+        }
+        val existingGroup = if (groupFile.isFile) groupFile.readText(StandardCharsets.UTF_8) else ""
+        val aidInetEntry = "aid_inet:x:3003:$passwdUser"
+        val hasAidInetMember = existingGroup.lineSequence().any { line ->
+            line.startsWith("aid_inet:x:3003:") &&
+                line.substringAfter("aid_inet:x:3003:")
+                    .split(',')
+                    .any { it.trim() == passwdUser }
+        }
+        if (!hasAidInetMember) {
+            val updatedGroup = buildString {
+                if (existingGroup.isNotBlank()) {
+                    var patchedLine = false
+                    for (line in existingGroup.trimEnd().lines()) {
+                        if (line.startsWith("aid_inet:x:3003:")) {
+                            val members = line.substringAfter("aid_inet:x:3003:")
+                                .split(',')
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .toMutableList()
+                            if (passwdUser !in members) {
+                                members += passwdUser
+                            }
+                            append("aid_inet:x:3003:").append(members.joinToString(",")).append('\n')
+                            patchedLine = true
+                        } else {
+                            append(line).append('\n')
+                        }
+                    }
+                    if (!patchedLine) {
+                        append(aidInetEntry).append('\n')
+                    }
+                } else {
+                    append("root:x:0:\n")
+                    append(aidInetEntry).append('\n')
+                }
+            }
+            groupFile.writeText(updatedGroup, StandardCharsets.UTF_8)
+            posixOps.chmod(groupFile.absolutePath, MODE_FILE_PLAIN)
         }
 
         val cores = cpuCoreCountProvider().coerceAtLeast(1)
@@ -455,22 +504,37 @@ class ProotRuntimeEngine(
             capacity = LAUNCH_OUTPUT_CHANNEL_CAPACITY,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
         )
-        val processScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+        val exceptionHandler = CoroutineExceptionHandler { _, _ ->
+            // Swallow background pipe-close errors during abrupt process stop/exit.
+        }
+        val processScope = CoroutineScope(SupervisorJob() + ioDispatcher + exceptionHandler)
 
         val stdoutJob = processScope.launch {
-            BufferedReader(InputStreamReader(child.stdoutStream, StandardCharsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    outputChannel.trySend(line)
+            try {
+                BufferedReader(InputStreamReader(child.stdoutStream, StandardCharsets.UTF_8)).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        outputChannel.trySend(line)
+                    }
                 }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: IOException) {
+                // pipe closed on stop/exit
             }
         }
         val stderrJob = processScope.launch {
-            BufferedReader(InputStreamReader(child.stderrStream, StandardCharsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    outputChannel.trySend(line)
+            try {
+                BufferedReader(InputStreamReader(child.stderrStream, StandardCharsets.UTF_8)).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        outputChannel.trySend(line)
+                    }
                 }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: IOException) {
+                // pipe closed on stop/exit
             }
         }
 
@@ -617,10 +681,22 @@ class ProotRuntimeEngine(
             withTimeout(oneshotTimeoutMs) {
                 coroutineScope {
                     val stdoutDeferred = async {
-                        child.stdoutStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        try {
+                            child.stdoutStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        } catch (t: CancellationException) {
+                            throw t
+                        } catch (_: IOException) {
+                            ""
+                        }
                     }
                     val stderrDeferred = async {
-                        child.stderrStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        try {
+                            child.stderrStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        } catch (t: CancellationException) {
+                            throw t
+                        } catch (_: IOException) {
+                            ""
+                        }
                     }
                     val code = runInterruptible { child.waitForExit() }
                     RuntimeExecResult(

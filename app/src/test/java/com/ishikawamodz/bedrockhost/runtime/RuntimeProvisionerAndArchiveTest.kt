@@ -608,4 +608,57 @@ class RuntimeProvisionerAndArchiveTest {
             assertTrue("Expected success: ${res.exceptionOrNull()}", res.isSuccess)
             assertEquals(RuntimeInstallState.NotInstalled, provisioner.installState.value)
         }
+
+    @Test
+    fun `hasActiveMountsUnder detects exact, nested, and space-escaped mounts and resetRuntime refuses deletion while mounted`() =
+        runTest {
+            val filesDir = tempFolder.newFolder("files-mount-guard")
+            val nativeLibDir = tempFolder.newFolder("native-mount-guard")
+            File(nativeLibDir, "libproot.so").writeText("proot")
+            File(nativeLibDir, "libproot_loader.so").writeText("loader")
+
+            val mountsFile = tempFolder.newFile("fake-mounts")
+            val provisioner = RuntimeProvisioner(
+                filesDir = filesDir,
+                nativeLibraryDir = nativeLibDir,
+                downloader = ArtifactDownloader { _, _, _ -> error("unused") },
+                posixOps = JvmPosixOps(),
+                ioDispatcher = Dispatchers.Unconfined,
+                mountsFile = mountsFile,
+            )
+
+            provisioner.rootfsDir.mkdirs()
+            val sentinel = File(provisioner.rootfsDir, "keep-me.txt").apply { writeText("safe") }
+            val rootfsCanonical = provisioner.rootfsDir.canonicalPath
+
+            // 1. Sibling directory sharing prefix must NOT trigger false positive
+            mountsFile.writeText(
+                "tmpfs ${rootfsCanonical}-other/dev tmpfs rw 0 0\n",
+                StandardCharsets.UTF_8,
+            )
+            assertFalse(RuntimeProvisioner.hasActiveMountsUnder(provisioner.rootfsDir, mountsFile))
+
+            // 2. Nested mount inside rootfsDir MUST be detected and block resetRuntime()
+            mountsFile.writeText(
+                "proc ${rootfsCanonical}/proc proc rw,relatime 0 0\n",
+                StandardCharsets.UTF_8,
+            )
+            assertTrue(RuntimeProvisioner.hasActiveMountsUnder(provisioner.rootfsDir, mountsFile))
+            val blocked = provisioner.resetRuntime()
+            assertTrue("resetRuntime must fail while mounted", blocked.isFailure)
+            assertTrue("rootfs sentinel must survive refused reset", sentinel.isFile)
+
+            // 3. Space-escaped (\040) mount point under target directory MUST be detected
+            val spacedDir = File(filesDir, "my rootfs dir").apply { mkdirs() }
+            val escapedMount = "${spacedDir.canonicalPath.replace(" ", "\\040")}/dev/shm"
+            mountsFile.writeText("tmpfs $escapedMount tmpfs rw 0 0\n", StandardCharsets.UTF_8)
+            assertTrue(RuntimeProvisioner.hasActiveMountsUnder(spacedDir, mountsFile))
+
+            // 4. Once mounts are cleared, resetRuntime() succeeds cleanly
+            mountsFile.writeText("tmpfs /tmp tmpfs rw 0 0\n", StandardCharsets.UTF_8)
+            assertFalse(RuntimeProvisioner.hasActiveMountsUnder(provisioner.rootfsDir, mountsFile))
+            val ok = provisioner.resetRuntime()
+            assertTrue("Expected reset success: ${ok.exceptionOrNull()}", ok.isSuccess)
+            assertFalse(provisioner.rootfsDir.exists())
+        }
 }

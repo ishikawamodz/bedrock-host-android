@@ -63,6 +63,22 @@ class AppContainer(context: Context) {
         )
     }
 
+    val rootChrootRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.RootChrootRuntimeEngine by lazy {
+        com.ishikawamodz.bedrockhost.runtime.RootChrootRuntimeEngine(
+            filesDir = appContext.filesDir,
+            cacheDir = appContext.cacheDir,
+            prootEngine = prootRuntimeEngine,
+            posixOps = AndroidPosixOps,
+        )
+    }
+
+    val adaptiveRuntimeEngine: com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine by lazy {
+        com.ishikawamodz.bedrockhost.runtime.AdaptiveRuntimeEngine(
+            prootEngine = prootRuntimeEngine,
+            rootChrootEngine = rootChrootRuntimeEngine,
+        )
+    }
+
     val runtimeProvisioner: RuntimeProvisioner by lazy {
         RuntimeProvisioner(
             filesDir = appContext.filesDir,
@@ -75,7 +91,7 @@ class AppContainer(context: Context) {
 
     val bedrockVanillaAdapter: BedrockVanillaAdapter by lazy {
         BedrockVanillaAdapter(
-            runtimeEngine = prootRuntimeEngine,
+            runtimeEngine = adaptiveRuntimeEngine,
         )
     }
 
@@ -145,6 +161,11 @@ class AppContainer(context: Context) {
     val worldBackupManager: com.ishikawamodz.bedrockhost.storage.WorldBackupManager by lazy {
         com.ishikawamodz.bedrockhost.storage.WorldBackupManager(
             posixOps = AndroidPosixOps,
+            prepareFilesForHotBackupRead = { worldsDir ->
+                if (adaptiveRuntimeEngine.isRootChrootActive) {
+                    rootChrootRuntimeEngine.relabelPathsForLiveRead(listOf(worldsDir))
+                }
+            },
         )
     }
 
@@ -187,6 +208,7 @@ class AppContainer(context: Context) {
     val hostPriorityController: com.ishikawamodz.bedrockhost.service.HostPriorityController by lazy {
         com.ishikawamodz.bedrockhost.service.HostPriorityController(
             dndPolicyController = com.ishikawamodz.bedrockhost.service.AndroidDndPolicyController(appContext),
+            governorRestoreFile = File(appContext.cacheDir, "governor_restore.txt"),
         )
     }
 

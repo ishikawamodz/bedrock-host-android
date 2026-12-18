@@ -67,6 +67,7 @@ class WorldBackupManager(
     private val hotSavePollIntervalMs: Long = DEFAULT_HOT_SAVE_POLL_INTERVAL_MS,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val limits: ArchiveLimits = ArchiveLimits(),
+    private val prepareFilesForHotBackupRead: (suspend (File) -> Unit)? = null,
 ) {
     private val hotBackupMutex = Mutex()
 
@@ -246,6 +247,9 @@ class WorldBackupManager(
                         e,
                     )
                 }
+                prepareFilesForHotBackupRead?.let { prepare ->
+                    runCatching { prepare(worldsDir) }
+                }
 
                 val backupsDir = ensureSafeBackupsDir(serverDir)
                 val targetZip = allocateBackupFile(backupsDir)
@@ -421,6 +425,9 @@ class WorldBackupManager(
                         "Timed out waiting for BDS 'save query' readiness after ${hotSaveQueryTimeoutMs}ms",
                         e,
                     )
+                }
+                prepareFilesForHotBackupRead?.let { prepare ->
+                    runCatching { prepare(canonicalTargetWorld) }
                 }
 
                 val outParent = outputZipFile.parentFile ?: serverDir
